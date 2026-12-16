@@ -1,0 +1,15 @@
+13Z92458 est bon chez nous
+
+dans le KPI, chaque DD prend le code rejet du 1er DD de son groupe (spec v1.1.5 : tous les axes sur l'oldest DD)
+
+17Z37766 est au rang 2 du groupe, son 1er DD est 13Z92458 code 20
+
+donc 17Z37766 est compté sur le code 20 : 1st DD = 1, 1st new DD = 1, comme tu le veux
+
+ta comparaison filtre notre table de détails sur code = 20 ligne par ligne
+
+17Z37766 a un code vide, donc il sort de ton filtre, mais il est bien dans le KPI
+
+l'écart 89/86 vient d'ailleurs : 18Z09873 (groupe 10Z96479) est 4 fois dans ta table_detail, 1 fois chez nous
+
+sans ce doublon tu retombes sur 86/42
