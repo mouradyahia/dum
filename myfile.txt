@@ -1,14 +1,20 @@
--- Why is 18Z09873 repeated 4 times in table_detail?
+-- Where does 18Z09873 go from 1 row to 4? Count it at each step of the flow.
+-- (if a table name fails, use the name shown in her Dataiku flow / Tables tab)
 
--- 1) Are the 4 rows exact copies?
---    distinct_rows = 1 -> exact copies (the same record loaded several times, nothing dedups it)
---    distinct_rows = 4 -> some column differs (a join multiplied the row)
-select count(*) as nb_rows,
-       count(distinct t::text) as distinct_rows
-from own_a101475_cor.table_detail t
+select 'cf_full' as step, count(*) from own_a101475_cor.cf_full where id_cash_flow = '18Z09873'
+union all select 'cf_rang', count(*) from own_a101475_cor.cf_rang where id_cash_flow = '18Z09873'
+union all select 'cf_full_rang2', count(*) from own_a101475_cor.cf_full_rang2 where id_cash_flow = '18Z09873'
+union all select 'cf_full_rang2_indic', count(*) from own_a101475_cor.cf_full_rang2_indic where id_cash_flow = '18Z09873'
+union all select 'tfaits_sans_db', count(*) from own_a101475_cor.tfaits_sans_db where id_cash_flow = '18Z09873';
+
+-- If cf_full already has more than 1 row: which joined column differs?
+select id_cash_flow, id_leasing_contract, id_leasing_fin_cdt, dd_dt_direct_debit,
+       failed_dt_cash_flow_failure_recording, failed_cod_cash_flow_failure_reason,
+       lib_of_contract_ibl, lib_of_contract_ibl_market, cod_rent_payment_frequency
+from own_a101475_cor.cf_full
 where id_cash_flow = '18Z09873';
 
--- 2) If distinct_rows > 1: show the 4 rows; the column whose value changes is the table it was joined to
-select *
-from own_a101475_cor.table_detail t
-where id_cash_flow = '18Z09873';
+-- Same group: is there more than one rank-1 row (rank() tie)?
+select id_cash_flow, dd_dt_direct_debit, num_cf_in_invoice
+from own_a101475_cor.cf_rang
+where id_leasing_invoice = 'FLL_3H388343';
