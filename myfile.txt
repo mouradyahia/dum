@@ -1,20 +1,38 @@
--- Where does 18Z09873 go from 1 row to 4? Count it at each step of the flow.
--- (if a table name fails, use the name shown in her Dataiku flow / Tables tab)
+-- 3 requêtes à lancer avec Annick en partage d'écran
 
-select 'cf_full' as step, count(*) from own_a101475_cor.cf_full where id_cash_flow = '18Z09873'
-union all select 'cf_rang', count(*) from own_a101475_cor.cf_rang where id_cash_flow = '18Z09873'
-union all select 'cf_full_rang2', count(*) from own_a101475_cor.cf_full_rang2 where id_cash_flow = '18Z09873'
-union all select 'cf_full_rang2_indic', count(*) from own_a101475_cor.cf_full_rang2_indic where id_cash_flow = '18Z09873'
-union all select 'tfaits_sans_db', count(*) from own_a101475_cor.tfaits_sans_db where id_cash_flow = '18Z09873';
+-- 3) règle du KPI : on compte les 1st new DD en prenant le code / IBL / marché / montant du 1er DD du groupe
+--    -> 86, et 17Z37766 est dans la liste
+with first_dd as (
+  select cod_country, cod_business_type, id_direct_debit_invoice, id_group_of_direct_debits
+  from direct_debits_cash_flow_details_pg
+  where flag_initial_direct_debit = 1
+    and cast(oldest_dd_due_date_in_group as date) = '2026-07-01'
+    and trim(direct_debit_failure_reason_code) = '20'
+    and lib_of_contract_ibl = 'TS' and lib_of_contract_ibl_market = 'ITC - PCs and Mobiles'
+    and direct_debit_amount <= 5000
+)
+select count(*) as nb_1st_new_dd,
+       sum(d.flag_failed_1st_new_direct_debit) as nb_1st_new_dd_ko,
+       bool_or(d.id_direct_debit = '17Z37766') as contient_17Z37766
+from direct_debits_cash_flow_details_pg d
+join first_dd f using (cod_country, cod_business_type, id_direct_debit_invoice, id_group_of_direct_debits)
+where d.flag_1st_new_direct_debit = 1;
 
--- If cf_full already has more than 1 row: which joined column differs?
-select id_cash_flow, id_leasing_contract, id_leasing_fin_cdt, dd_dt_direct_debit,
-       failed_dt_cash_flow_failure_recording, failed_cod_cash_flow_failure_reason,
-       lib_of_contract_ibl, lib_of_contract_ibl_market, cod_rent_payment_frequency
-from own_a101475_cor.cf_full
-where id_cash_flow = '18Z09873';
+-- 4) la ligne du KPI : 86 / 42, identique au point 3
+select direct_debit_day_of_month, nb_contracts_1st_new_direct_debits, nb_contracts_with_failed_1st_new_direct_debits
+from "DIRECT_DEBITS_CASH_FLOW_KPI"
+where year_and_month_of_1st_direct_debits = '2026-07' and direct_debit_day_of_month = '1'
+  and lib_of_contract_ibl = 'TS' and lib_of_contract_ibl_market = 'ITC - PCs and Mobiles'
+  and trim(direct_debit_failure_reason_code) = '20' and direct_debit_amount_range = '[0 - 5000]';
 
--- Same group: is there more than one rank-1 row (rank() tie)?
-select id_cash_flow, dd_dt_direct_debit, num_cf_in_invoice
-from own_a101475_cor.cf_rang
-where id_leasing_invoice = 'FLL_3H388343';
+-- 6) le doublon : 18Z09873 est 4 fois dans ta table_detail ...
+select id_cash_flow, photo_date, count(*) as nb_copies
+from own_a101475_cor.table_detail
+where id_leasing_invoice = 'FLL_3H388343'
+group by id_cash_flow, photo_date;
+
+-- 7) ... et 1 fois chez nous
+select id_direct_debit, cast(tech_photo_date as date) as photo_date, count(*) as nb_copies
+from direct_debits_cash_flow_details_pg
+where id_direct_debit_invoice = 'FLL_3H388343'
+group by 1, 2;
