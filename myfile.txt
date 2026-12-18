@@ -141,7 +141,7 @@ if __name__ == "__main__":
     cnt = get_partition_value("country")           # iso2, e.g. fr
     if cnt not in ISO3:
         raise RuntimeError(f"[fusion] unknown country {cnt}: add it to ISO2")
-    ph2 = from_phase2(dataiku.Dataset(PH2).get_dataframe(infer_with_pandas=False), run_date, cnt)
+    ph2 = from_phase2(dataiku.Dataset(PH2).get_dataframe(infer_with_pandas=False, na_values=[""]), run_date, cnt)
 
     src = dataiku.Dataset(PH1)
     info = src.get_location_info()["info"]
