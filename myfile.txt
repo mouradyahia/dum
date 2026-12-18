@@ -1,80 +1,16 @@
-13Z92458 est bon chez nous
+# DIRECT_DEBITS_CASH_FLOW_KPI - Data Quality rule "Check PK is unique"
+def process(last_values, dataset, partition_id):
 
-dans le KPI, chaque DD prend le code rejet du 1er DD de son groupe (spec v1.1.5 : tous les axes sur l'oldest DD)
+    AXES = ["tech_photo_date", "year_and_month_of_1st_direct_debits", "country_of_direct_debits", "direct_debit_failure_reason_code",
+        "lib_of_direct_debit_failure_reason_code", "lib_of_contract_ibl", "lib_of_contract_ibl_market",
+        "direct_debit_amount_range", "direct_debit_day_of_month"]
 
-17Z37766 est au rang 2 du groupe, son 1er DD est 13Z92458 code 20
+    if partition_id:
+        dataset.add_read_partitions(partition_id)   # each partition is a full snapshot: check only the one evaluated
+    df = dataset.get_dataframe()
 
-donc 17Z37766 est compté sur le code 20 : 1st DD = 1, 1st new DD = 1, comme tu le veux
+    if df.duplicated(subset=AXES).any():
+        df = df[df.duplicated(subset=AXES, keep=False)]
+        return "ERROR", f"Il existe des doublons sur la clé: {AXES} (partition {partition_id}), {df}"
 
-ta comparaison filtre notre table de détails sur code = 20 ligne par ligne
-
-17Z37766 a un code vide, donc il sort de ton filtre, mais il est bien dans le KPI
-
-l'écart 89/86 vient d'ailleurs : 18Z09873 (groupe 10Z96479) est 4 fois dans ta table_detail, 1 fois chez nous
-
-sans ce doublon tu retombes sur 86/42
-
-
--- ============================================================
--- Requêtes pour vérifier chaque point (PostgreSQL, base db-cor)
--- ============================================================
-
--- 1) le groupe 13Z92458 chez nous : 2 lignes, rang 1 = 13Z92458 code 20, rang 2 = 17Z37766 code vide, 1st new DD = 1
-select id_group_of_direct_debits, id_direct_debit, direct_debit_date, oldest_dd_due_date_in_group,
-       trim(direct_debit_failure_reason_code) as code,
-       flag_initial_direct_debit, flag_1st_new_direct_debit, flag_failed_1st_new_direct_debit
-from direct_debits_cash_flow_details_pg
-where id_group_of_direct_debits = '13Z92458'
-order by direct_debit_date;
-
--- 2) filtre ligne par ligne (ta comparaison) : 1 seule ligne, 17Z37766 disparaît car code vide
-select id_direct_debit, trim(direct_debit_failure_reason_code) as code
-from direct_debits_cash_flow_details_pg
-where id_group_of_direct_debits = '13Z92458'
-  and trim(direct_debit_failure_reason_code) = '20';
-
--- 3) règle du KPI : on compte les 1st new DD en prenant le code / IBL / marché / montant du 1er DD du groupe
---    -> 86, et 17Z37766 est dans la liste
-with first_dd as (
-  select cod_country, cod_business_type, id_direct_debit_invoice, id_group_of_direct_debits
-  from direct_debits_cash_flow_details_pg
-  where flag_initial_direct_debit = 1
-    and cast(oldest_dd_due_date_in_group as date) = '2026-07-01'
-    and trim(direct_debit_failure_reason_code) = '20'
-    and lib_of_contract_ibl = 'TS' and lib_of_contract_ibl_market = 'ITC - PCs and Mobiles'
-    and direct_debit_amount <= 5000
-)
-select count(*) as nb_1st_new_dd,
-       sum(d.flag_failed_1st_new_direct_debit) as nb_1st_new_dd_ko,
-       bool_or(d.id_direct_debit = '17Z37766') as contient_17Z37766
-from direct_debits_cash_flow_details_pg d
-join first_dd f using (cod_country, cod_business_type, id_direct_debit_invoice, id_group_of_direct_debits)
-where d.flag_1st_new_direct_debit = 1;
-
--- 4) la ligne du KPI : 86 / 42, identique au point 3
-select direct_debit_day_of_month, nb_contracts_1st_new_direct_debits, nb_contracts_with_failed_1st_new_direct_debits
-from "DIRECT_DEBITS_CASH_FLOW_KPI"
-where year_and_month_of_1st_direct_debits = '2026-07' and direct_debit_day_of_month = '1'
-  and lib_of_contract_ibl = 'TS' and lib_of_contract_ibl_market = 'ITC - PCs and Mobiles'
-  and trim(direct_debit_failure_reason_code) = '20' and direct_debit_amount_range = '[0 - 5000]';
-
--- 5) ta table_detail_2 sur la même ligne : 89 lignes mais 86 DD distincts
-select count(*) as nb_lignes,
-       count(distinct id_cash_flow || '|' || id_leasing_invoice) as nb_dd_distincts
-from own_a101475_cor.table_detail_2
-where mm = '2026-07' and jj = '1'
-  and trim(lb_ibl) = 'TS' and trim(lb_ibl_market) = 'ITC - PCs and Mobiles'
-  and trim(cd_failed) = '20' and tranche = '[0 - 5000]'
-  and flag_1st_new_direct_debit::text = '1';
-
--- 6) le doublon : 18Z09873 est 4 fois dans ta table_detail ...
-select id_cash_flow, photo_date, count(*) as nb_copies
-from own_a101475_cor.table_detail
-where id_leasing_invoice = 'FLL_3H388343'
-group by id_cash_flow, photo_date;
-
--- 7) ... et 1 fois chez nous
-select id_direct_debit, cast(tech_photo_date as date) as photo_date, count(*) as nb_copies
-from direct_debits_cash_flow_details_pg
-where id_direct_debit_invoice = 'FLL_3H388343'
-group by 1, 2;
+    return "OK", f"Pas de doublons sur la clé: {AXES} (partition {partition_id})"
