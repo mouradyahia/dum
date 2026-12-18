@@ -1,33 +1,170 @@
--- DIRECT_DEBITS_CASH_FLOW_KPI : where do the duplicates come from?
--- Assumption: the partition columns are called country and photo_date (the dimension names).
--- If Q1 fails on a column name, run Q0 and replace them.
+# ===== 1) recipe compute_complete_kpis_history (full code) =====
+# -*- coding: utf-8 -*-
+# PRODUCT: in : PH1_var_stats_stacked (PostgreSQL, phase 1), PHASE2_02_COR_DESIGN.DIRECT_DEBITS_CASH_FLOW_KPI_PH2 (phase 2)
+#          out: DIRECT_DEBITS_CASH_FLOW_KPI (PostgreSQL, 4 years), partitioned by country only: one run = one country,
+#               the partition is replaced, so the table holds ONE vision per country (the current one).
+#          phase 2 dependency: photo_date "All available", country "Equals".
+#
+# Run date: project variable kpi_run_date (e.g. 2026-09-30) to rebuild the vision as of an earlier date,
+#           empty or absent = the latest phase 2 photo of the country (normal monthly run).
+#
+# Phase 2: every photo up to the run date; each (country, month) comes from the latest photo holding it.
+# Phase 1: only the (country, month) that no phase 2 photo covers. Never both on the same month.
+# Country: internal "country" = iso2 (fr) for both phases; output "country" = iso2, "country_of_direct_debits" = iso3 (FRA).
+import numpy as np
+import pandas as pd
+import dataiku
+from dataiku import SQLExecutor2
 
--- Q0: column names of the table
-SELECT column_name FROM information_schema.columns
-WHERE table_name = 'DIRECT_DEBITS_CASH_FLOW_KPI' ORDER BY ordinal_position;
 
--- Q1: how many runs (partitions) the table holds. Expected for the "current vision": 1 per country
-SELECT country, photo_date, COUNT(*) AS n
-FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
-GROUP BY 1, 2 ORDER BY 1, 2;
+RETENTION_MONTHS = 48
+PH1 = "PH1_var_stats_stacked"
+PH2 = "PHASE2_02_COR_DESIGN.DIRECT_DEBITS_CASH_FLOW_KPI_PH2"
+OUT = "DIRECT_DEBITS_CASH_FLOW_KPI"
 
--- Q2: duplicates INSIDE one run. Expected 0 rows. Any row = bug in the recipe
-SELECT photo_date, tech_photo_date, year_and_month_of_1st_direct_debits, country_of_direct_debits,
-       direct_debit_failure_reason_code, lib_of_direct_debit_failure_reason_code, lib_of_contract_ibl,
-       lib_of_contract_ibl_market, direct_debit_amount_range, direct_debit_day_of_month, COUNT(*) AS n
-FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
-GROUP BY 1,2,3,4,5,6,7,8,9,10
-HAVING COUNT(*) > 1
-ORDER BY n DESC
-LIMIT 50;
+ISO2 = {"FRA": "fr", "ITA": "it", "NLD": "nl", "GBR": "gb", "ESP": "es", "BEL": "be", "DEU": "de"}   # iso3 -> iso2
+ISO3 = {v: k for k, v in ISO2.items()}                                                               # iso2 -> iso3
 
--- Q3: duplicates ACROSS runs (whole table). Rows here but none in Q2 = only the old run is the problem
-SELECT tech_photo_date, year_and_month_of_1st_direct_debits, country_of_direct_debits,
-       direct_debit_failure_reason_code, lib_of_direct_debit_failure_reason_code, lib_of_contract_ibl,
-       lib_of_contract_ibl_market, direct_debit_amount_range, direct_debit_day_of_month,
-       COUNT(*) AS n, STRING_AGG(DISTINCT photo_date::text, ', ') AS runs
-FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
-GROUP BY 1,2,3,4,5,6,7,8,9
-HAVING COUNT(*) > 1
-ORDER BY n DESC
-LIMIT 50;
+# phase 2 name -> internal name (the phase 1 one); the output is renamed back to the phase 2 names
+AXES_P2 = {"year_and_month_of_1st_direct_debits": "month_year",
+           "country_of_direct_debits": "country",
+           "direct_debit_failure_reason_code": "code",
+           "lib_of_direct_debit_failure_reason_code": "lib_code",
+           "lib_of_contract_ibl": "ibl", "lib_of_contract_ibl_market": "marche",
+           "direct_debit_amount_range": "plage_montant",
+           "direct_debit_day_of_month": "prelevement_day"}
+AXES = list(AXES_P2.values())
+RATES_P2 = {"1st_new_direct_debits_success_rate": "success_rate", "2nd_new_direct_debits_success_rate": "success_rate_2"}
+# phase 2 name -> common name. nb_DD / amount_DD do not exist in phase 1 (empty there).
+MEASURES = {f"{p2}_contracts_{name}_direct_debits": f"{p1}_{short}"
+            for name, short in [("1st", "DD"), ("with_failed_1st", "DD_KO"), ("1st_new", "NDD"), ("with_failed_1st_new", "NDD_KO"),
+                                ("2nd_new", "NDD2"), ("with_failed_2nd_new", "NDD2_KO")]
+            for p2, p1 in [("nb", "nb"), ("amt", "amount")]}
+
+
+def get_partition_value(dimension):
+    """Value of the partition dimension (e.g. 'nl' or '2026-07-31')."""
+    flow_variables = dataiku.dku_flow_variables
+    for prefix in ("DKU_DST_", "DKU_SRC_"):
+        value = flow_variables.get(prefix + dimension)
+        if value:
+            return value
+    raise ValueError(f"Dimension '{dimension}' not found. Available variables: {sorted(flow_variables)}")
+
+
+def clean(col):
+    """12.0 / '12.0' / ' 12 ' -> '12'; empty -> None."""
+    s = col.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+    return s.astype(object).where(s.notna() & (s != ""), None)
+
+
+def from_phase2(df, run_date, cnt):
+    df = df.drop(columns=list(RATES_P2) + ["1st_direct_debits_success_rate", "country"], errors="ignore").rename(columns={**AXES_P2, **MEASURES})   # rates recomputed after the sum
+    if df.empty:
+        raise RuntimeError("[fusion] phase 2 is empty: nothing written")
+    df = df[df["country"].str.upper() == ISO3[cnt]].copy()                # input is iso3 (FRA)
+    if df.empty:
+        raise RuntimeError(f"[fusion] no phase 2 rows for {cnt}: nothing written")
+    df["country"] = cnt                                                     # iso2 from here on
+    if df["tech_photo_date"].isna().any():
+        raise RuntimeError("[fusion] phase 2 lines without tech_photo_date: nothing written")
+    df["tech_photo_date"] = pd.to_datetime(df["tech_photo_date"], utc=True).dt.tz_localize(None).dt.normalize()
+    if not run_date:
+        run_date = df["tech_photo_date"].max()                              # normal run: the latest photo
+    print(f"[fusion] {cnt} | run date {pd.Timestamp(run_date).date()}")
+    df = df[df["tech_photo_date"] <= pd.Timestamp(run_date)].copy()      # photos after the run date are not read
+    if df.empty:
+        raise RuntimeError(f"[fusion] no phase 2 photo up to {run_date}: nothing written")
+    # each photo holds several months: per country and month, keep only the latest photo that holds it
+    df = df[df["tech_photo_date"] == df.groupby(["country", "month_year"])["tech_photo_date"].transform("max")].copy()
+    df["code"] = clean(df["code"])
+    df["prelevement_day"] = clean(df["prelevement_day"])
+    df["lib_code"] = clean(df["lib_code"])
+    nums = list(MEASURES.values())
+    df[nums] = df[nums].astype(float)
+    df = df.groupby(AXES + ["tech_photo_date"], dropna=False, as_index=False)[nums].sum()   # sums the business types
+    df["success_rate"] = 1 - (df["nb_NDD_KO"] / df["nb_NDD"]).fillna(0)   # same formula as phase 1
+    df["success_rate_2"] = 1 - (df["nb_NDD2_KO"] / df["nb_NDD2"]).fillna(0)
+    df["phase"] = "PHASE_2"
+    return df
+
+
+def from_phase1(df, cnt):
+    df["country"] = cnt                                                     # iso2; the SQL already filtered on it
+    df["code"] = clean(df["code"])
+    df["prelevement_day"] = clean(df["prelevement_day"])
+    df["nb_DD"] = df["amount_DD"] = np.nan
+    df["lib_code"] = df["tech_photo_date"] = None
+    df["phase"] = "PHASE_1"
+    return df
+
+
+def fuse(ph1, ph2):
+    key = ["country", "month_year"]
+    covered = pd.MultiIndex.from_frame(ph2[key].drop_duplicates())
+    ph1 = ph1[~pd.MultiIndex.from_frame(ph1[key]).isin(covered)]       # phase 1 only where phase 2 has nothing
+    oldest = str(pd.Period(ph2["month_year"].max(), "M") - (RETENTION_MONTHS - 1))
+    out = pd.concat([ph1, ph2], ignore_index=True)
+    out = out[out["month_year"] >= oldest]
+    n_dups = out.duplicated(AXES).sum()
+    if n_dups:
+        raise RuntimeError(f"[fusion] {n_dups} duplicate axis sets: nothing written")
+    print(f"[fusion] kept from {oldest} | phase 2 months: {ph2.groupby('country')['month_year'].agg(['min', 'max', 'nunique']).to_dict('index')}")
+    print(out.groupby(["country", "phase"]).agg(rows=("code", "size"), first=("month_year", "min"), last=("month_year", "max")))
+    cols = AXES + list(MEASURES.values()) + list(RATES_P2.values()) + ["tech_photo_date", "phase"]
+    out = out[cols].copy()
+    money = [c for c in MEASURES.values() if c.startswith("amount_")] + list(RATES_P2.values())
+    out[money] = out[money].astype(float).round(2)                       # amounts and rates: 2 decimals
+    counts = [c for c in MEASURES.values() if c.startswith("nb_")]
+    out[counts] = out[counts].round().astype("Int64")                    # counts: nullable int -> bigint in PG, None stays NULL
+    return out
+
+
+def to_phase2_names(df):
+    back = {v: k for k, v in {**AXES_P2, **MEASURES, **RATES_P2}.items()}
+    out = df.rename(columns=back)
+    out["country"] = out["country_of_direct_debits"]                        # iso2
+    out["country_of_direct_debits"] = out["country"].map(ISO3)              # iso3
+    out["tech_ingestion_ts"] = pd.Timestamp.now(tz="UTC")
+    return out[[c for c in out.columns if c not in ("phase", "country")] + ["phase", "country"]]   # same order as the table
+
+
+def phase1_sql(table, oldest, cnt):
+    """Phase 1 holds every combination of axes, most of them with 0 everywhere (37.9 M rows): those are not read."""
+    return f"""SELECT * FROM {table}
+               WHERE month_year >= '{oldest}' AND lower(country) LIKE '{cnt}%'
+                 AND greatest("nb_DD_KO", "nb_NDD", "nb_NDD_KO", "nb_NDD2", "nb_NDD2_KO") > 0"""
+
+
+if __name__ == "__main__":
+    run_date = (dataiku.get_custom_variables().get("kpi_run_date") or "").strip() or None   # None = latest photo
+    cnt = get_partition_value("country")           # iso2, e.g. fr
+    if cnt not in ISO3:
+        raise RuntimeError(f"[fusion] unknown country {cnt}: add it to ISO2")
+    ph2 = from_phase2(dataiku.Dataset(PH2).get_dataframe(infer_with_pandas=False), run_date, cnt)
+
+    src = dataiku.Dataset(PH1)
+    info = src.get_location_info()["info"]
+    table = f'"{info["schema"]}"."{info["table"]}"' if info.get("schema") else f'"{info["table"]}"'
+    oldest = str(pd.Period(ph2["month_year"].max(), "M") - (RETENTION_MONTHS - 1))
+    ph1 = SQLExecutor2(dataset=src).query_to_df(phase1_sql(table, oldest, cnt))
+    if ph1.empty:
+        raise RuntimeError("[fusion] phase 1 is empty: nothing written")
+
+    dataiku.Dataset(OUT).write_with_schema(to_phase2_names(fuse(from_phase1(ph1, cnt), ph2)))
+
+
+# ===== 2) DQ rule "Check PK is unique" on DIRECT_DEBITS_CASH_FLOW_KPI : back to the whole table =====
+def process(last_values, dataset, partition_id):
+
+    AXES = ["tech_photo_date", "year_and_month_of_1st_direct_debits", "country_of_direct_debits", "direct_debit_failure_reason_code",
+        "lib_of_direct_debit_failure_reason_code", "lib_of_contract_ibl", "lib_of_contract_ibl_market",
+        "direct_debit_amount_range", "direct_debit_day_of_month"]
+
+    df = dataset.get_dataframe()   # whole table: one vision per country, so the key is unique across everything
+
+    if df.duplicated(subset=AXES).any():
+        df = df[df.duplicated(subset=AXES, keep=False)]
+        return "ERROR", f"Il existe des doublons sur la clé: {AXES}, {df}"
+
+    return "OK", f"Pas de doublons sur la clé: {AXES}"
