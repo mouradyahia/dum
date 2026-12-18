@@ -5,8 +5,9 @@
 #               The same month is therefore present in several partitions: readers filter on ONE photo_date (the latest).
 #          phase 2 dependency: photo_date "All available" (photos after the run date are dropped here), country "Equals".
 #
-# Phase 2: every photo up to the run date. A photo counts only for its own month and the 5 before (PH2_MONTHS_PER_PHOTO):
-#          the older lines a photo may hold are ignored.
+# Phase 2: the photo of the run month, then the photo of the month before, and so on: it stops at the first month
+#          that has no photo (photos 07, 09, 10 and a run on 10: photos 10 and 09 are used, 07 is not).
+#          A photo counts only for its own month and the 5 before (PH2_MONTHS_PER_PHOTO): the older lines it may hold are ignored.
 #          Each (country, month) comes from the latest photo that counts for it.
 # Phase 1: only the (country, month) that no phase 2 photo covers. Never both on the same month.
 # Country: internal "country" = iso2 (fr) for both phases; output "country" = iso2, "country_of_direct_debits" = iso3 (FRA).
@@ -76,9 +77,18 @@ def from_phase2(df, run_date, cnt):
     except (ValueError, TypeError):
         raise RuntimeError(f"[fusion] run date '{run_date}' is not a date (expected e.g. 2026-09-30): nothing written")
     print(f"[fusion] {cnt} | run date {run_date.date()} | phase 2 photos: {sorted(str(d.date()) for d in df['tech_photo_date'].unique())}")
-    df = df[df["tech_photo_date"] <= pd.Timestamp(run_date)].copy()      # photos after the run date are not read
+    # photos used: the one of the run month, then back month by month until a month has no photo
+    photo_month = df["tech_photo_date"].dt.to_period("M")
+    available, used, m = set(photo_month), [], run_date.to_period("M")
+    while m in available:
+        used.append(m)
+        m -= 1
+    if not used:
+        raise RuntimeError(f"[fusion] no phase 2 photo for the run month {run_date.to_period('M')}: nothing written")
+    print(f"[fusion] photos used: {used[-1]} -> {used[0]}")
+    df = df[photo_month.isin(used) & (df["tech_photo_date"] <= run_date)].copy()
     if df.empty:
-        raise RuntimeError(f"[fusion] no phase 2 photo up to {run_date}: nothing written")
+        raise RuntimeError(f"[fusion] no phase 2 photo up to {run_date.date()}: nothing written")
     # a photo counts only for its last PH2_MONTHS_PER_PHOTO months (photo 2026-08-31: 2026-03 -> 2026-08)
     month = pd.PeriodIndex(df["month_year"], freq="M")
     age = (df["tech_photo_date"].dt.year * 12 + df["tech_photo_date"].dt.month) - (month.year * 12 + month.month)
