@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
 # PRODUCT: in : PH1_var_stats_stacked (PostgreSQL, phase 1), PHASE2_02_COR_DESIGN.DIRECT_DEBITS_CASH_FLOW_KPI_PH2 (phase 2)
-#          out: DIRECT_DEBITS_CASH_FLOW_KPI (PostgreSQL, 4 years), partitioned by country only: one run = one country,
-#               the partition is replaced, so the table holds ONE vision per country (the current one).
-#          phase 2 dependency: photo_date "All available", country "Equals".
-#
-# Run date: project variable kpi_run_date (e.g. 2026-09-30) to rebuild the vision as of an earlier date,
-#           empty or absent = the latest phase 2 photo of the country (normal monthly run).
+#          out: DIRECT_DEBITS_CASH_FLOW_KPI (PostgreSQL), partitioned country x photo_date: one run = one country, one run date.
+#               Each partition is the complete vision (48 months) as of its photo_date; a run replaces only its own partition.
+#               The same month is therefore present in several partitions: readers filter on ONE photo_date (the latest).
+#          phase 2 dependency: photo_date "All available" (photos after the run date are dropped here), country "Equals".
 #
 # Phase 2: every photo up to the run date; each (country, month) comes from the latest photo holding it.
 # Phase 1: only the (country, month) that no phase 2 photo covers. Never both on the same month.
@@ -68,17 +66,13 @@ def from_phase2(df, run_date, cnt):
     if df["tech_photo_date"].isna().any():
         raise RuntimeError("[fusion] phase 2 lines without tech_photo_date: nothing written")
     df["tech_photo_date"] = pd.to_datetime(df["tech_photo_date"], utc=True).dt.tz_localize(None).dt.normalize()
-    latest = df["tech_photo_date"].max()
     if not run_date:
-        run_date = latest                                                   # normal run: the latest photo
+        raise RuntimeError("[fusion] no run date (photo_date partition): nothing written")
     try:
         run_date = pd.Timestamp(run_date).normalize()
     except (ValueError, TypeError):
-        raise RuntimeError(f"[fusion] kpi_run_date '{run_date}' is not a date (expected e.g. 2026-09-30): nothing written")
+        raise RuntimeError(f"[fusion] run date '{run_date}' is not a date (expected e.g. 2026-09-30): nothing written")
     print(f"[fusion] {cnt} | run date {run_date.date()} | phase 2 photos: {sorted(str(d.date()) for d in df['tech_photo_date'].unique())}")
-    if run_date < latest:
-        print(f"[fusion] WARNING: kpi_run_date {run_date.date()} is older than the latest photo {latest.date()}: "
-              f"the table will hold an OLD vision. Empty the project variable kpi_run_date for the normal run.")
     df = df[df["tech_photo_date"] <= pd.Timestamp(run_date)].copy()      # photos after the run date are not read
     if df.empty:
         raise RuntimeError(f"[fusion] no phase 2 photo up to {run_date}: nothing written")
@@ -165,7 +159,7 @@ def phase1_sql(table, oldest, cnt):
 
 
 if __name__ == "__main__":
-    run_date = (dataiku.get_custom_variables().get("kpi_run_date") or "").strip() or None   # None = latest photo
+    run_date = get_partition_value("photo_date")   # e.g. 2026-10-31: the vision as of that date
     cnt = get_partition_value("country")           # iso2, e.g. fr
     if cnt not in ISO3:
         raise RuntimeError(f"[fusion] unknown country {cnt}: add it to ISO2")
@@ -184,5 +178,5 @@ if __name__ == "__main__":
         print("[fusion] phase 2 covers the 48 months: phase 1 is not read any more")
         ph1 = None
 
-    # every check is done before this line: on any error the table keeps its previous vision
+    # every check is done before this line: on any error the partition keeps what it held
     dataiku.Dataset(OUT).write_with_schema(to_phase2_names(fuse(ph1, ph2)))
