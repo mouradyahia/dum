@@ -1,16 +1,33 @@
-# DIRECT_DEBITS_CASH_FLOW_KPI - Data Quality rule "Check PK is unique"
-def process(last_values, dataset, partition_id):
+-- DIRECT_DEBITS_CASH_FLOW_KPI : where do the duplicates come from?
+-- Assumption: the partition columns are called country and photo_date (the dimension names).
+-- If Q1 fails on a column name, run Q0 and replace them.
 
-    AXES = ["tech_photo_date", "year_and_month_of_1st_direct_debits", "country_of_direct_debits", "direct_debit_failure_reason_code",
-        "lib_of_direct_debit_failure_reason_code", "lib_of_contract_ibl", "lib_of_contract_ibl_market",
-        "direct_debit_amount_range", "direct_debit_day_of_month"]
+-- Q0: column names of the table
+SELECT column_name FROM information_schema.columns
+WHERE table_name = 'DIRECT_DEBITS_CASH_FLOW_KPI' ORDER BY ordinal_position;
 
-    if partition_id:
-        dataset.add_read_partitions(partition_id)   # each partition is a full snapshot: check only the one evaluated
-    df = dataset.get_dataframe()
+-- Q1: how many runs (partitions) the table holds. Expected for the "current vision": 1 per country
+SELECT country, photo_date, COUNT(*) AS n
+FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
+GROUP BY 1, 2 ORDER BY 1, 2;
 
-    if df.duplicated(subset=AXES).any():
-        df = df[df.duplicated(subset=AXES, keep=False)]
-        return "ERROR", f"Il existe des doublons sur la clé: {AXES} (partition {partition_id}), {df}"
+-- Q2: duplicates INSIDE one run. Expected 0 rows. Any row = bug in the recipe
+SELECT photo_date, tech_photo_date, year_and_month_of_1st_direct_debits, country_of_direct_debits,
+       direct_debit_failure_reason_code, lib_of_direct_debit_failure_reason_code, lib_of_contract_ibl,
+       lib_of_contract_ibl_market, direct_debit_amount_range, direct_debit_day_of_month, COUNT(*) AS n
+FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
+GROUP BY 1,2,3,4,5,6,7,8,9,10
+HAVING COUNT(*) > 1
+ORDER BY n DESC
+LIMIT 50;
 
-    return "OK", f"Pas de doublons sur la clé: {AXES} (partition {partition_id})"
+-- Q3: duplicates ACROSS runs (whole table). Rows here but none in Q2 = only the old run is the problem
+SELECT tech_photo_date, year_and_month_of_1st_direct_debits, country_of_direct_debits,
+       direct_debit_failure_reason_code, lib_of_direct_debit_failure_reason_code, lib_of_contract_ibl,
+       lib_of_contract_ibl_market, direct_debit_amount_range, direct_debit_day_of_month,
+       COUNT(*) AS n, STRING_AGG(DISTINCT photo_date::text, ', ') AS runs
+FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
+GROUP BY 1,2,3,4,5,6,7,8,9
+HAVING COUNT(*) > 1
+ORDER BY n DESC
+LIMIT 50;
