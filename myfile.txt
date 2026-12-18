@@ -211,3 +211,147 @@ def process(last_values, dataset, partition_id):
 # FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
 # WHERE country = 'fr' AND photo_date = '2026-10-31'
 # GROUP BY 1, 2 ORDER BY 1;
+
+
+# ===== 4) local simulation on dummy data (recipes/test_fusion_simulation.py, not for Dataiku) =====
+# # Simulation of compute_KPIs_PH1_PH2 on dummy data: phase 2 photos 08..12 of 2026, one run per month.
+# # Each photo holds 6 months. From one photo to the next, on a month they share: 2 % of the rows disappear,
+# # 10 % new rows appear, and every amount changes. The expected result is computed here WITHOUT the recipe code.
+# import _dataiku_stub, sys  # noqa: F401,E401
+# sys.modules["dataiku"].SQLExecutor2 = None
+# import contextlib, io, itertools, random
+# import pandas as pd
+# import compute_KPIs_PH1_PH2 as P
+# 
+# random.seed(7)
+# KEY = ["tech_photo_date", "year_and_month_of_1st_direct_debits", "country_of_direct_debits", "direct_debit_failure_reason_code",
+#        "lib_of_direct_debit_failure_reason_code", "lib_of_contract_ibl", "lib_of_contract_ibl_market",
+#        "direct_debit_amount_range", "direct_debit_day_of_month"]                       # the key of the DQ rule
+# COMBOS = list(itertools.product(["12", "14", "20", None], ["BLS", "ELS", "TS"], ["FARM", "ITC", "HEALTH", "OE"],
+#                                 ["[0 - 5000]", "[5001 - 10000]", "[10001 - 20000]", "[20001 - 30000]"], ["1", "2", "4-10", "11-20", "21-31"]))
+# PHOTOS = {p: [str(m) for m in pd.period_range(pd.Period(p[:7], "M") - 5, p[:7], freq="M")]
+#           for p in ["2026-08-31", "2026-09-30", "2026-10-31", "2026-11-30", "2026-12-31"]}
+# 
+# 
+# def month_rows(previous):
+#     """Rows of one month in one photo: {combo: nb}. From the previous photo: -2 %, +10 %, amounts changed."""
+#     if previous is None:
+#         combos = random.sample(COMBOS, 200)
+#     else:
+#         kept = random.sample(sorted(previous, key=str), round(len(previous) * 0.98))
+#         free = [c for c in COMBOS if c not in previous]
+#         combos = kept + random.sample(free, round(len(previous) * 0.10))
+#     return {c: random.randint(1, 500) for c in combos}
+# 
+# 
+# # S[photo][month] = {combo: nb}
+# S, last = {}, {}
+# for photo, months in PHOTOS.items():
+#     S[photo] = {}
+#     for m in months:
+#         S[photo][m] = last[m] = month_rows(last.get(m))
+# 
+# M = list(P.MEASURES)
+# def phase2_table():
+#     rows = []
+#     for photo, months in S.items():
+#         for m, content in months.items():
+#             for (code, ibl, marche, rng, day), nb in content.items():
+#                 for part in (nb // 3, nb - nb // 3):                                  # 2 business types: the recipe sums them
+#                     rows.append({"year_and_month_of_1st_direct_debits": m, "country_of_direct_debits": "FRA",
+#                                  "direct_debit_failure_reason_code": code, "lib_of_direct_debit_failure_reason_code": code and "L" + code,
+#                                  "lib_of_contract_ibl": ibl, "lib_of_contract_ibl_market": marche, "direct_debit_amount_range": rng,
+#                                  "direct_debit_day_of_month": day, "tech_photo_date": photo,
+#                                  **{x: 0 for x in M}, "nb_contracts_1st_direct_debits": part})
+#     return pd.DataFrame(rows)
+# 
+# 
+# def phase1_table():
+#     """Phase 1 goes up to 2026-05: it overlaps phase 2 on 03, 04, 05 to check that it is never used there."""
+#     rows = []
+#     for m in pd.period_range("2022-01", "2026-05", freq="M"):
+#         for code, ibl, marche, rng, day in random.sample(COMBOS, 60):
+#             rows.append({"month_year": str(m), "country": "fr", "code": code, "ibl": ibl, "marche": marche, "plage_montant": rng,
+#                          "prelevement_day": day, "nb_DD_KO": 1.0, "nb_NDD": 0.0, "nb_NDD_KO": 0.0, "nb_NDD2": 0.0, "nb_NDD2_KO": 0.0,
+#                          "amount_DD_KO": 5.0, "amount_NDD": 0.0, "amount_NDD_KO": 0.0, "amount_NDD2": 0.0, "amount_NDD2_KO": 0.0,
+#                          "success_rate": 1.0, "success_rate_2": 1.0})
+#     return pd.DataFrame(rows)
+# 
+# 
+# PH2_TABLE, PH1_TABLE = phase2_table(), phase1_table()
+# 
+# 
+# def run(table, run_date):
+#     """What the recipe does in __main__, on the dummy tables. `table` is the output table: {country: rows}."""
+#     with contextlib.redirect_stdout(io.StringIO()):
+#         ph2 = P.from_phase2(PH2_TABLE.copy(), run_date, "fr")
+#         needed = P.months_without_phase2(ph2)
+#         ph1 = P.from_phase1(PH1_TABLE[PH1_TABLE.month_year >= needed[0]].copy(), "fr") if needed else None
+#         out = P.to_phase2_names(P.fuse(ph1, ph2))
+#     table["fr"] = out                                                                  # the partition of the country is replaced
+#     return pd.concat(table.values(), ignore_index=True)
+# 
+# 
+# def expected_source(run_date):
+#     """Independent of the recipe: month -> photo it must come from (None = phase 1)."""
+#     photos = [p for p in PHOTOS if p <= run_date]
+#     last_month = pd.Period(max(m for p in photos for m in PHOTOS[p]), "M")
+#     out = {}
+#     for m in map(str, pd.period_range(last_month - 47, last_month, freq="M")):
+#         holding = [p for p in photos if m in PHOTOS[p]]
+#         out[m] = max(holding) if holding else None
+#     return out
+# 
+# 
+# table, sequential = {}, {}
+# print(f"{'run':<12}{'rows':>7}  {'months':>6}  window             phase 1          phase 2 photo used per month")
+# for run_date in PHOTOS:
+#     full = run(table, run_date)
+#     sequential[run_date] = full
+#     exp = expected_source(run_date)
+#     month_col, photo_col = "year_and_month_of_1st_direct_debits", "tech_photo_date"
+# 
+#     # claim 1: the table holds exactly the 48 expected months, one vision
+#     assert sorted(full[month_col].unique()) == sorted(exp), run_date
+#     assert len(exp) == 48
+#     # claim 2: unique on the key of the DQ rule, across the WHOLE table
+#     assert not full.duplicated(KEY).any(), run_date
+#     for m, photo in exp.items():
+#         got = full[full[month_col] == m]
+#         if photo is None:
+#             # claim 3: months without phase 2 come from phase 1, and only from it
+#             assert set(got.phase) == {"PHASE_1"} and got[photo_col].isna().all(), (run_date, m)
+#             assert len(got) == (PH1_TABLE.month_year == m).sum(), (run_date, m)
+#         else:
+#             # claim 4: a phase 2 month comes from ONE photo, the newest that holds it
+#             assert set(got.phase) == {"PHASE_2"} and set(got[photo_col].astype(str).str[:10]) == {photo}, (run_date, m)
+#             # claim 5: exactly the rows of that photo: disappeared rows are gone, new rows are there, amounts are the new ones
+#             want = S[photo][m]
+#             have = {(r.direct_debit_failure_reason_code, r.lib_of_contract_ibl, r.lib_of_contract_ibl_market, r.direct_debit_amount_range,
+#                      r.direct_debit_day_of_month): r.nb_contracts_1st_direct_debits for r in got.itertuples()}
+#             have = {(None if pd.isna(k[0]) else k[0],) + k[1:]: v for k, v in have.items()}
+#             assert have == want, (run_date, m, len(have), len(want))
+#     p1 = [m for m, p in exp.items() if p is None]
+#     used = " ".join(f"{m[5:]}={p[5:7]}" for m, p in exp.items() if p)
+#     print(f"{run_date:<12}{len(full):>7}  {len(exp):>6}  {min(exp)} -> {max(exp)}  {p1[0]} -> {p1[-1]}  {used}")
+# 
+# # claim 6: no memory of earlier runs. Running 12 alone on an empty table = running 08, 09, 10, 11, 12 in a row
+# alone = run({}, "2026-12-31")
+# cols = [c for c in alone.columns if c != "tech_ingestion_ts"]
+# a = alone[cols].sort_values(KEY).reset_index(drop=True); b = sequential["2026-12-31"][cols].sort_values(KEY).reset_index(drop=True)
+# pd.testing.assert_frame_equal(a, b)
+# # claim 7: order does not matter. Run 12, then go back to 09: the table is the 09 vision again
+# back = run({"fr": alone}, "2026-09-30")
+# pd.testing.assert_frame_equal(back[cols].sort_values(KEY).reset_index(drop=True), sequential["2026-09-30"][cols].sort_values(KEY).reset_index(drop=True))
+# # claim 8: rows that disappeared between two photos do not survive in the table
+# gone = set(S["2026-11-30"]["2026-07"]) - set(S["2026-12-31"]["2026-07"]); new = set(S["2026-12-31"]["2026-07"]) - set(S["2026-11-30"]["2026-07"])
+# july = alone[alone.year_and_month_of_1st_direct_debits == "2026-07"]
+# print(f"\nmonth 2026-07, photo 11 -> photo 12: {len(S['2026-11-30']['2026-07'])} rows, {len(gone)} disappeared, {len(new)} new, "
+#       f"{len(S['2026-12-31']['2026-07'])} in photo 12 | in the table after run 12: {len(july)}")
+# assert len(july) == len(S["2026-12-31"]["2026-07"])
+# 
+# # the OLD design (output partitioned by photo_date: every run kept): the same key appears in several runs
+# old = pd.concat([sequential["2026-09-30"], sequential["2026-10-31"]], ignore_index=True)
+# print(f"old design, runs 09 + 10 both kept: {len(old)} rows, {old.duplicated(KEY).sum()} duplicates on the key")
+# assert old.duplicated(KEY).any()
+# print("SIMULATION OK")
