@@ -69,9 +69,17 @@ def from_phase2(df, run_date, cnt):
     if df["tech_photo_date"].isna().any():
         raise RuntimeError("[fusion] phase 2 lines without tech_photo_date: nothing written")
     df["tech_photo_date"] = pd.to_datetime(df["tech_photo_date"], utc=True).dt.tz_localize(None).dt.normalize()
+    latest = df["tech_photo_date"].max()
     if not run_date:
-        run_date = df["tech_photo_date"].max()                              # normal run: the latest photo
-    print(f"[fusion] {cnt} | run date {pd.Timestamp(run_date).date()}")
+        run_date = latest                                                   # normal run: the latest photo
+    try:
+        run_date = pd.Timestamp(run_date).normalize()
+    except (ValueError, TypeError):
+        raise RuntimeError(f"[fusion] kpi_run_date '{run_date}' is not a date (expected e.g. 2026-09-30): nothing written")
+    print(f"[fusion] {cnt} | run date {run_date.date()} | phase 2 photos: {sorted(str(d.date()) for d in df['tech_photo_date'].unique())}")
+    if run_date < latest:
+        print(f"[fusion] WARNING: kpi_run_date {run_date.date()} is older than the latest photo {latest.date()}: "
+              f"the table will hold an OLD vision. Empty the project variable kpi_run_date for the normal run.")
     df = df[df["tech_photo_date"] <= pd.Timestamp(run_date)].copy()      # photos after the run date are not read
     if df.empty:
         raise RuntimeError(f"[fusion] no phase 2 photo up to {run_date}: nothing written")
@@ -99,16 +107,37 @@ def from_phase1(df, cnt):
     return df
 
 
+def window(ph2):
+    """The 48 months kept, ending on the latest phase 2 month: ['2022-11', ..., '2026-10']."""
+    last = pd.Period(ph2["month_year"].max(), "M")
+    return [str(m) for m in pd.period_range(last - (RETENTION_MONTHS - 1), last, freq="M")]
+
+
+def months_without_phase2(ph2):
+    """Months of the window that no phase 2 photo covers: the only ones phase 1 is read for."""
+    return sorted(set(window(ph2)) - set(ph2["month_year"]))
+
+
 def fuse(ph1, ph2):
+    """ph1 = None when phase 2 covers the whole window (phase 1 has slid out)."""
     key = ["country", "month_year"]
-    covered = pd.MultiIndex.from_frame(ph2[key].drop_duplicates())
-    ph1 = ph1[~pd.MultiIndex.from_frame(ph1[key]).isin(covered)]       # phase 1 only where phase 2 has nothing
-    oldest = str(pd.Period(ph2["month_year"].max(), "M") - (RETENTION_MONTHS - 1))
-    out = pd.concat([ph1, ph2], ignore_index=True)
-    out = out[out["month_year"] >= oldest]
+    if ph1 is None:
+        out = ph2.copy()
+    else:
+        covered = pd.MultiIndex.from_frame(ph2[key].drop_duplicates())
+        ph1 = ph1[~pd.MultiIndex.from_frame(ph1[key]).isin(covered)]   # phase 1 only where phase 2 has nothing
+        out = pd.concat([ph1, ph2], ignore_index=True)
+    months = window(ph2)
+    oldest = months[0]
+    out = out[out["month_year"].isin(months)]
     n_dups = out.duplicated(AXES).sum()
     if n_dups:
         raise RuntimeError(f"[fusion] {n_dups} duplicate axis sets: nothing written")
+    # a hole = a month with nothing between the first and the last month of the history (missing photos or missing phase 1)
+    have = set(out["month_year"])
+    holes = [m for m in months if m > min(have) and m not in have]
+    if holes:
+        raise RuntimeError(f"[fusion] months with no data inside the history: {holes}: nothing written")
     print(f"[fusion] kept from {oldest} | phase 2 months: {ph2.groupby('country')['month_year'].agg(['min', 'max', 'nunique']).to_dict('index')}")
     print(out.groupby(["country", "phase"]).agg(rows=("code", "size"), first=("month_year", "min"), last=("month_year", "max")))
     cols = AXES + list(MEASURES.values()) + list(RATES_P2.values()) + ["tech_photo_date", "phase"]
@@ -143,18 +172,24 @@ if __name__ == "__main__":
         raise RuntimeError(f"[fusion] unknown country {cnt}: add it to ISO2")
     ph2 = from_phase2(dataiku.Dataset(PH2).get_dataframe(infer_with_pandas=False, na_values=[""]), run_date, cnt)
 
-    src = dataiku.Dataset(PH1)
-    info = src.get_location_info()["info"]
-    table = f'"{info["schema"]}"."{info["table"]}"' if info.get("schema") else f'"{info["table"]}"'
-    oldest = str(pd.Period(ph2["month_year"].max(), "M") - (RETENTION_MONTHS - 1))
-    ph1 = SQLExecutor2(dataset=src).query_to_df(phase1_sql(table, oldest, cnt))
-    if ph1.empty:
-        raise RuntimeError("[fusion] phase 1 is empty: nothing written")
+    needed = months_without_phase2(ph2)
+    if needed:
+        src = dataiku.Dataset(PH1)
+        info = src.get_location_info()["info"]
+        table = f'"{info["schema"]}"."{info["table"]}"' if info.get("schema") else f'"{info["table"]}"'
+        ph1 = SQLExecutor2(dataset=src).query_to_df(phase1_sql(table, needed[0], cnt))
+        if ph1.empty:
+            raise RuntimeError(f"[fusion] phase 1 is empty but {len(needed)} months need it ({needed[0]} -> {needed[-1]}): nothing written")
+        ph1 = from_phase1(ph1, cnt)
+    else:
+        print("[fusion] phase 2 covers the 48 months: phase 1 is not read any more")
+        ph1 = None
 
-    dataiku.Dataset(OUT).write_with_schema(to_phase2_names(fuse(from_phase1(ph1, cnt), ph2)))
+    # every check is done before this line: on any error the table keeps its previous vision
+    dataiku.Dataset(OUT).write_with_schema(to_phase2_names(fuse(ph1, ph2)))
 
 
-# ===== 2) DQ rule "Check PK is unique" on DIRECT_DEBITS_CASH_FLOW_KPI : back to the whole table =====
+# ===== 2) DQ rule "Check PK is unique" on DIRECT_DEBITS_CASH_FLOW_KPI : whole table =====
 def process(last_values, dataset, partition_id):
 
     AXES = ["tech_photo_date", "year_and_month_of_1st_direct_debits", "country_of_direct_debits", "direct_debit_failure_reason_code",
@@ -168,3 +203,11 @@ def process(last_values, dataset, partition_id):
         return "ERROR", f"Il existe des doublons sur la clé: {AXES}, {df}"
 
     return "OK", f"Pas de doublons sur la clé: {AXES}"
+
+
+# ===== 3) SQL to run BEFORE deploying: does fr have a month with no data? (the new recipe refuses to write if so) =====
+# Expected: 48 rows, one per month from 2022-11 to 2026-10, no month missing.
+# SELECT year_and_month_of_1st_direct_debits AS month, phase, MAX(tech_photo_date) AS photo, COUNT(*) AS n
+# FROM "DIRECT_DEBITS_CASH_FLOW_KPI"
+# WHERE country = 'fr' AND photo_date = '2026-10-31'
+# GROUP BY 1, 2 ORDER BY 1;
