@@ -35,8 +35,8 @@ def day_range(col):
 
 
 def success_rate(nb, failed):
-    """KPI mapping: nb / nb with failed, 2 decimals (DOUBLE 15,2). Empty when nb with failed = 0 (case not described in the mapping)."""
-    return F.when(F.col(failed) != 0, F.round(F.col(nb) / F.col(failed), 2))
+    """KPI mapping: 1 - failed / nb, 2 decimals. No re-debit (nb = 0): 1, as in phase 1."""
+    return F.when(F.col(nb) > 0, F.round(1 - F.col(failed) / F.col(nb), 2)).otherwise(F.lit(1.0))
 
 
 def build_kpi(det, photo_date):
