@@ -1,3 +1,5 @@
+# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
+# -*- coding: utf-8 -*-
 import dataiku
 from dataiku import spark as dkuspark
 from pyspark import SparkContext
@@ -6,117 +8,231 @@ from pyspark.sql import functions as F
 
 from COR.prep import get_partition_value
 
+# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
+RECOMPUTE_MONTHS = 6
+GROUP_BY_LOT = False
+INVOICE_PREFIX   = "FLL"
 
-# Fixed by the specs and the business answers: constants, not project variables.
-AMOUNT_BOUNDS = [5000, 10000, 20000, 30000, 40000, 60000, 100000]  # upper bounds of the amount ranges (KPI mapping v1.1.5)
+# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
+# THese are already enforced; just to be sure
+CASH_FLOW_FILTERS = {
+    "cod_cash_flow_type": ["DIRECT_DEBIT"],
+    "cod_cash_flow_direction": ["CREDIT"],
+}
 
-SRC = "DIRECT_DEBITS_CASH_FLOW_DETAILS"
-OUT = "DIRECT_DEBITS_CASH_FLOW_KPI_PH2"
-# a group of direct debits = one invoice (DETAILS rule 4 ranks per invoice). id_group_of_direct_debits alone is NOT
-# unique: one cash flow paying 2 invoices gives 2 groups with the same id (e.g. 89Y81993 on FLL_K0435854 / FLL_K0435855)
-GK = ["cod_country", "cod_business_type", "id_direct_debit_invoice", "id_group_of_direct_debits"]
+DS = "PHASE2_01_COR_DATASET."
+SRC = {
+    "invoice":             DS + "prep_cash_flow_ctr_fin_cdt_invoice_monthly_v1",
+    "cash_flow":           DS + "prep_cash_flow_monthly_v1",
+    "direct_debit":        DS + "prep_direct_debit_cash_flow_monthly_v1",
+    "failed":              DS + "prep_failed_cash_flow_monthly_v1",
+    "failure_reason":      DS + "prep_typ_cash_flow_failure_reason_monthly_v1",
+    "financing_condition": DS + "prep_c_leasing_financing_condition_monthly_v1",
+    "market":              DS + "prep_marche_ibl_ctrqtd_monthly_v1",
+}
 
-AXES = ["year_and_month_of_1st_direct_debits", "country_of_direct_debits", "direct_debit_failure_reason_code",
-        "lib_of_direct_debit_failure_reason_code", "lib_of_contract_ibl", "lib_of_contract_ibl_market",
-        "direct_debit_amount_range", "direct_debit_day_of_month"]
+OUT = "DIRECT_DEBITS_CASH_FLOW_DETAILS"
 
-def amount_range(col):
-    """Same labels and limits as phase 1: up to 5001 -> '[0 - 5000]', up to 10001 -> '[5001 - 10000]', ..., '[100001 - inf]'."""
-    expr = F.lit(f"[{AMOUNT_BOUNDS[-1] + 1} - inf]")
-    for lo, hi in reversed(list(zip([-1] + AMOUNT_BOUNDS[:-1], AMOUNT_BOUNDS))):
-        expr = F.when(col <= hi, F.lit(f"[{lo + 1} - {hi}]")).otherwise(expr)
-    return F.when(col.isNotNull(), expr)
-
-
-def day_range(col):
-    """1, 2, 3, then 4-10, 11-20, 21-31 (KPI mapping)."""
-    d = F.dayofmonth(col)
-    return F.when(d <= 3, d.cast("string")).when(d <= 10, "4-10").when(d <= 20, "11-20").when(d <= 31, "21-31")
-
-
-def success_rate(nb, failed):
-    """KPI mapping: 1 - failed / nb, 2 decimals. No re-debit (nb = 0): 1, as in phase 1."""
-    return F.when(F.col(nb) > 0, F.round(1 - F.col(failed) / F.col(nb), 2)).otherwise(F.lit(1.0))
+# * Keys of grouping
+K3 = ["cod_country", "cod_business_type", "id_cash_flow"]
+PK = K3 + ["id_leasing_contract", "id_leasing_fin_cdt", "id_leasing_invoice"]
+OUT_PK = ["cod_business_type", "cod_country", "id_direct_debit", "id_direct_debit_contract",
+          "id_direct_debit_financing_condition", "id_direct_debit_invoice"]
 
 
-def build_kpi(det, photo_date):
-    """det: the DETAILS table (all months) -> one row per axis set, all cohorts."""
-    # mois_emission is no longer in DETAILS
-    det = det.withColumn("mois_emission", F.date_format("direct_debit_date", "yyyy-MM"))
+# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
+def build_details(inv, cf, dd, fail, rsn, fc, mkt, photo_date):
+    """7 DataFrames of ONE photo and ONE country -> DETAILS lines of months M-5..M.
 
-    # Filtre
-    det = det.filter(F.date_format("tech_photo_date", "yyyy-MM-dd") <= photo_date)
-    n_null = det.filter(F.col("mois_emission").isNull()).count()
+    inv : cod_country, cod_business_type, id_cash_flow, id_leasing_contract, id_leasing_fin_cdt,
+          id_leasing_invoice, mt_direct_debit
+    cf  : cod_country, cod_business_type, id_cash_flow (+ filter columns)
+    dd  : cod_country, cod_business_type, id_cash_flow, dt_direct_debit (date), dt_closing_direct_debit_cash_flow
+    fail: cod_country, cod_business_type, id_cash_flow, dt_closing_failed_cash_flow, dt_failure (date), cod_cash_flow_failure_reason
+    rsn : cod_country, cod_business_type, cod_cash_flow_failure_reason, lib_cash_flow_failure_reason
+    fc  : cod_country, cod_business_type, id_leasing_contract, id_leasing_fin_cdt, cod_rent_payment_frequency
+    mkt : id_leasing_contract, marche_code, marche, ibl, dtvaleur   (already the country of the partition)
+    """
+
+    # Factures de loyer uniquement, montans sommé par clé de détail (mapping v1.1.5)
+    inv = (inv.filter(F.col("id_leasing_invoice").startswith(INVOICE_PREFIX))
+           .groupBy(*PK).agg(F.sum("mt_direct_debit").alias("mt_direct_debit")))
+
+    for col, values in CASH_FLOW_FILTERS.items():
+        cf = cf.filter(F.col(col).isin(values))
+    # rule 13 (v1.1.7): several natures for one debit -> empty first, else MANUAL, else AUTOMATIC
+    nature = F.col("cod_cash_flow_processing_nature")
+    cf = cf.groupBy(*K3).agg(F.when(F.max(nature.isNull().cast("int")) == 0, F.max(nature)).alias("cod_cash_flow_processing_nature"))
+    # v1.1.6 (provisional): DIRECT_DEBIT duplicates removed by group by key + date, max closing date
+    dd = dd.groupBy(*K3, "dt_direct_debit").agg(F.max("dt_closing_direct_debit_cash_flow").alias("dt_closing_direct_debit_cash_flow"))
+
+
+    # 2. one line per debit x contract x lot x invoice: inner cash flow, LEFT direct debit (mapping);
+    #    Direct Debit date is not nullable in the mapping -> stop if a line has none
+    base = inv.join(cf, K3).join(dd, K3, "left")
+    n_null = base.filter(F.col("dt_direct_debit").isNull()).count()
     if n_null:
-        raise RuntimeError(f"[kpi] {n_null} DETAILS lines without date: partitions written with the old column names? rebuild them")
-    w_mois = Window.partitionBy("cod_country", "mois_emission")
-    det = (det.withColumn("_derniere", F.max("tech_photo_date").over(w_mois))
-           .filter(F.col("tech_photo_date") == F.col("_derniere"))
-           .drop("_derniere"))
+        raise RuntimeError(f"[details] {n_null} lines without dt_direct_debit (spec: not null), nothing written")
 
-    # one indicator pair per flag: count of lines at 1, sum of their amounts
-    FLAGS = {"flag_initial_direct_debit": "contracts_1st_direct_debits",
-             "flag_failed_initial_direct_debit": "contracts_with_failed_1st_direct_debits",
-             "flag_1st_new_direct_debit": "contracts_1st_new_direct_debits",
-             "flag_failed_1st_new_direct_debit": "contracts_with_failed_1st_new_direct_debits",
-             "flag_2nd_new_direct_debit": "contracts_2nd_new_direct_debits",
-             "flag_failed_2nd_new_direct_debit": "contracts_with_failed_2nd_new_direct_debits"}
+    # 3. groups and attempt order (rules 4, 5, 6 v1.1.6) PER INVOICE (T1), on the whole photo:
+    #    a debit on several invoices can have a different group / order on each invoice
+    grp_key = ["cod_country", "cod_business_type", "id_leasing_invoice"] + (["id_leasing_fin_cdt"] if GROUP_BY_LOT else [])
+    pairs = base.select(*grp_key, "id_cash_flow", "dt_direct_debit").distinct()
+    w_inv = Window.partitionBy(*grp_key).orderBy("dt_direct_debit", "id_cash_flow")
+    pairs = (pairs
+             .withColumn("dd_order_num_in_group", F.row_number().over(w_inv))                # rule 5: rank of this debit on this invoice
+             .withColumn("id_group_direct_debits", F.first("id_cash_flow").over(w_inv))       # rule 4: debit of the oldest date on this invoice
+             .withColumn("dt_oldest_dd_due_date_in_group", F.first("dt_direct_debit").over(w_inv))  # rule 6: date of that first debit
+             .withColumn("flg_invoice_seen", (F.col("dd_order_num_in_group") > 1).cast("int"))      # rules 9-12: T1 existed
+             .drop("dt_direct_debit"))
+    base = base.join(pairs, grp_key + ["id_cash_flow"])
 
-    def nb(flag):
-        return F.sum(F.col(flag)).cast("int").alias("nb_" + FLAGS[flag])   # v1.1.4: INTEGER
+    # 4. failures (rules 1, 2, 3): several records for one debit -> the one of the max closing date (mapping v1.1.8)
+    w_f = Window.partitionBy(*K3).orderBy(F.col("dt_closing_failed_cash_flow").desc())
+    fail = fail.withColumn("rn", F.row_number().over(w_f)).filter("rn = 1").drop("rn", "dt_closing_failed_cash_flow")
+    rsn = rsn.dropDuplicates(["cod_country", "cod_business_type", "cod_cash_flow_failure_reason"])
+    fail = fail.join(rsn, ["cod_country", "cod_business_type", "cod_cash_flow_failure_reason"], "left")
+    base = base.join(fail, K3, "left")
 
-    def amt(flag):
-        total = F.sum(F.when(F.col(flag) == 1, F.col("direct_debit_amount")).otherwise(0))
-        return F.round(total, 2).cast("double").alias("amt_" + FLAGS[flag])
+    # 5. periodicity (lot level), market / IBL (contract level): last known value, then frozen with the month
+    fc = fc.dropDuplicates(["cod_country", "cod_business_type", "id_leasing_contract", "id_leasing_fin_cdt"])
+    base = base.join(fc, ["cod_country", "cod_business_type", "id_leasing_contract", "id_leasing_fin_cdt"], "left")
+    w_m = Window.partitionBy("id_leasing_contract").orderBy(F.col("dtvaleur").desc_nulls_last())
+    mkt = mkt.withColumn("rn", F.row_number().over(w_m)).filter("rn = 1").drop("rn", "dtvaleur")
+    base = base.join(mkt, ["id_leasing_contract"], "left")     # same country: the partition
 
-    # mapping v1.1.5: every axis is taken on the oldest DD of the group = the line whose
-    # direct_debit_date = oldest_dd_due_date_in_group (tie: smallest id_direct_debit, DETAILS rule 4)
-    first = Window.partitionBy(*GK).orderBy("id_direct_debit", "id_direct_debit_financing_condition", "id_direct_debit_contract")   # deterministic
-    oldest = (det.filter(F.col("direct_debit_date") == F.col("oldest_dd_due_date_in_group"))
-                 .withColumn("_n", F.row_number().over(first)).filter("_n = 1")
-                 .select(*GK,
-                         F.col("direct_debit_failure_reason_code").alias("_code"),
-                         F.col("lib_of_direct_debit_failure_reason_code").alias("_lib"),
-                         F.col("lib_of_contract_ibl").alias("_ibl"),
-                         F.col("lib_of_contract_ibl_market").alias("_market"),
-                         amount_range(F.col("direct_debit_amount")).alias("_range")))
-    # left: no filter (v1.1.5). Oldest DD before the history start -> month/day known, other axes NULL
-    det = det.join(oldest, GK, "left")
-    kpi = (det.withColumn("year_and_month_of_1st_direct_debits", F.date_format("oldest_dd_due_date_in_group", "yyyy-MM"))
-              .withColumn("country_of_direct_debits", F.col("cod_country"))
-              .withColumn("direct_debit_failure_reason_code", F.col("_code"))
-              .withColumn("lib_of_direct_debit_failure_reason_code", F.col("_lib"))
-              .withColumn("lib_of_contract_ibl", F.col("_ibl"))
-              .withColumn("lib_of_contract_ibl_market", F.col("_market"))
-              .withColumn("direct_debit_amount_range", F.col("_range"))
-              .withColumn("direct_debit_day_of_month", day_range(F.col("oldest_dd_due_date_in_group")))
-              .groupBy(*AXES)
-              .agg(*[f(flag) for flag in FLAGS for f in (nb, amt)]))
-    kpi = (kpi.withColumn("1st_new_direct_debits_success_rate",
-                          success_rate("nb_contracts_1st_new_direct_debits", "nb_contracts_with_failed_1st_new_direct_debits"))
-              .withColumn("2nd_new_direct_debits_success_rate",
-                          success_rate("nb_contracts_2nd_new_direct_debits", "nb_contracts_with_failed_2nd_new_direct_debits")))
+    # 6. the 6 indicators (rules 7..12): order 1 = DD, 2 = NDD1, 3 = NDD2, > 3 not flagged (validated)
+    #    failed = failure date not null (rules 8, 10, 12); orders 2 and 3 need the line's invoice already debited (rules 9-12)
+    failed = F.col("dt_failure").isNotNull()
+    def flag(order, cond):
+        seen = F.lit(True) if order == 1 else (F.col("flg_invoice_seen") == 1)
+        return F.when(seen & (F.col("dd_order_num_in_group") == order) & cond, 1).otherwise(0)
+    base = (base
+            .withColumn("flg_initial_dd",        flag(1, F.lit(True)))
+            .withColumn("flg_failed_initial_dd", flag(1, failed))
+            .withColumn("flg_1st_new_dd",        flag(2, F.lit(True)))
+            .withColumn("flg_failed_1st_new_dd", flag(2, failed))
+            .withColumn("flg_2nd_new_dd",        flag(3, F.lit(True)))
+            .withColumn("flg_failed_2nd_new_dd", flag(3, failed)))
 
-    return (kpi.withColumn("tech_photo_date", F.lit(photo_date).cast("date"))
-               .withColumn("tech_ingestion_ts", F.current_timestamp()))
+    # 7. keep only the recompute window M-5 .. M (older months are frozen in the Data Product)
+    m_first = F.trunc(F.lit(photo_date).cast("date"), "month")
+    out = base.filter((F.col("dt_direct_debit") >= F.add_months(m_first, -(RECOMPUTE_MONTHS - 1))) 
+                      & (F.col("dt_direct_debit") <  F.add_months(m_first, 1))
+                     )
 
+    
+    # 8. projection with the data product names (same as the as-built rules.py, plus 4 columns at the end)
+    return out.select(
+        "cod_business_type",
+        "cod_country",
+        F.col("id_cash_flow").alias("id_direct_debit"),
+        F.col("id_leasing_contract").alias("id_direct_debit_contract"),
+        F.col("id_leasing_fin_cdt").alias("id_direct_debit_financing_condition"),
+        F.col("id_leasing_invoice").alias("id_direct_debit_invoice"),
+        F.col("dt_direct_debit").alias("direct_debit_date"),
+        F.col("mt_direct_debit").alias("direct_debit_amount"),
+        F.col("cod_cash_flow_failure_reason").alias("direct_debit_failure_reason_code"),
+        F.col("lib_cash_flow_failure_reason").alias("lib_of_direct_debit_failure_reason_code"),
+        F.col("dt_failure").alias("direct_debit_failure_date"),
+        F.col("marche_code").alias("code_of_contract_ibl_market"),
+        F.col("marche").alias("lib_of_contract_ibl_market"),
+        F.col("ibl").alias("lib_of_contract_ibl"),
+        F.col("cod_rent_payment_frequency").alias("lib_of_financing_condition_recurrence"),
+        F.col("cod_cash_flow_processing_nature").alias("direct_debit_processing_type"),
+        F.col("id_group_direct_debits").alias("id_group_of_direct_debits"),
+        "dd_order_num_in_group",
+        F.col("dt_oldest_dd_due_date_in_group").alias("oldest_dd_due_date_in_group"),
+        F.col("flg_initial_dd").alias("flag_initial_direct_debit"),
+        F.col("flg_failed_initial_dd").alias("flag_failed_initial_direct_debit"),
+        F.col("flg_1st_new_dd").alias("flag_1st_new_direct_debit"),
+        F.col("flg_failed_1st_new_dd").alias("flag_failed_1st_new_direct_debit"),
+        F.col("flg_2nd_new_dd").alias("flag_2nd_new_direct_debit"),
+        F.col("flg_failed_2nd_new_dd").alias("flag_failed_2nd_new_direct_debit"),
+        F.current_timestamp().alias("tech_ingestion_ts"),
+        F.lit(photo_date).cast("date").alias("tech_photo_date"),       # photo that wrote the line
+    )
 
-def validate(df_kpi):
-    n = df_kpi.count()
-    dups = df_kpi.groupBy(*AXES).count().filter("count > 1").count()
-    print(f"[kpi] {n} rows, {dups} duplicate axis sets")
-    if n == 0 or dups:
-        raise RuntimeError(f"[kpi] {n} rows, {dups} duplicates: nothing written")
+def read(key, renames, country, photo_date, latest=False):
+    # latest=True: most recent photo <= photo_date (market: photos not end of month, input on 'All available')
+    df = dkuspark.get_dataframe(sql, dataiku.Dataset(SRC[key]))
+    photo = F.date_format("tech_photo_date", "yyyy-MM-dd")
+    df = df.filter((photo <= photo_date) & (F.col("tech_country_partition") == country))
+    if latest:
+        df = df.filter(photo == F.lit(df.agg(F.max(photo)).first()[0]))
+    else:
+        df = df.filter(photo == photo_date)
+    for old, new in renames.items():
+        df = df.withColumnRenamed(old, new)
+    return df
+
+def validate(df_out):
+    # controls before writing: not empty, PK unique (decided: uniqueness check at each load)
+    n = df_out.count()
+    dups = df_out.groupBy(*OUT_PK).count().filter("count > 1")
+    n_dups = dups.count()
+
+    print(f"[details] {n} lines, {n_dups} duplicate keys")
+    if n == 0:
+        raise RuntimeError(f"[details] empty result for {country}|{photo_date}: photo missing or filters wrong, nothing written")
+    if n_dups:
+        dups.show(50, truncate=False)   # the repeated keys, to send to DCP
+        raise RuntimeError(f"[details] {n_dups} duplicate DETAILS keys, nothing written")
 
 
 if __name__ == "__main__":
-    sc = SparkContext.getOrCreate()
-    sql = SQLContext(sc)
+
+    sql = SQLContext(SparkContext.getOrCreate())
+    country = get_partition_value("country")
     photo_date = get_partition_value("photo_date")
-    print(f"[kpi] {OUT} | photo {photo_date} | full rebuild from {SRC}")
+    print(f"[details] {OUT} | partition {country}|{photo_date} | window {RECOMPUTE_MONTHS} months")
 
-    det = dkuspark.get_dataframe(sql, dataiku.Dataset(SRC))
-    df_kpi = build_kpi(det, photo_date).cache()
-    validate(df_kpi)
+    inv_rename = {"cod_country_iso3_cash_flow": "cod_country",
+                  "cod_business_type_cash_flow": "cod_business_type"}
+    inv = (read("invoice", inv_rename, country, photo_date)
+           .select(*PK, F.col("mt_settled").cast("decimal(18,2)").alias("mt_direct_debit")))
 
-    dkuspark.write_with_schema(dataiku.Dataset(OUT), df_kpi)
+    cf_rename = {"cod_country_iso3_cash_flow": "cod_country",
+                 "cod_business_type_cash_flow": "cod_business_type",
+                 "cod_payment_method": "cod_cash_flow_type"}
+    cf = (read("cash_flow", cf_rename, country, photo_date)
+          .drop_duplicates(["tech_row_hash"])
+          .select(*K3, "cod_cash_flow_processing_nature", *CASH_FLOW_FILTERS.keys()))
+
+    dd_rename = {"cod_country_iso3_direct_debit_cash_flow": "cod_country",
+                 "cod_business_type_direct_debit_cash_flow": "cod_business_type",
+                 "id_direct_debit_cash_flow": "id_cash_flow"}
+    dd = (read("direct_debit", dd_rename, country, photo_date)
+        .select(*K3, F.to_date("dt_direct_debit").alias("dt_direct_debit"), "dt_closing_direct_debit_cash_flow"))
+
+    fail_rename = {"cod_country_iso3_failed_cash_flow": "cod_country",
+                   "cod_business_type_failed_cash_flow": "cod_business_type"}
+    fail = (read("failed", fail_rename, country, photo_date)
+            .select(*K3, "dt_closing_failed_cash_flow",
+                    F.to_date("dt_cash_flow_failure_recording").alias("dt_failure"),
+                    "cod_cash_flow_failure_reason"))
+
+    rsn_rename = {"cod_country_iso3_cash_flow_failure_reason": "cod_country",
+                  "cod_business_type_cash_flow_failure_reason": "cod_business_type"}
+    rsn = (read("failure_reason", rsn_rename, country, photo_date)
+           .select("cod_country", "cod_business_type", "cod_cash_flow_failure_reason", "lib_cash_flow_failure_reason"))
+
+    # mapping v1.1.4: joined on the CONTRACT country / business columns
+    fc_rename = {"cod_country_iso3_leasing_contract": "cod_country",
+                 "cod_business_type_leasing_contract": "cod_business_type"}
+    fc = (read("financing_condition", fc_rename, country, photo_date)
+        .select("cod_country", "cod_business_type", "id_leasing_contract", "id_leasing_fin_cdt",
+                "cod_rent_payment_frequency"))
+
+    mkt = (read("market", {}, country, photo_date, latest=True)
+           .select(F.col("contrat_code").alias("id_leasing_contract"),
+                   "marche_code", "marche", "ibl", F.to_date("dtvaleur").alias("dtvaleur")))
+
+    df_out = build_details(inv, cf, dd, fail, rsn, fc, mkt, photo_date).cache()
+
+    validate(df_out)
+
+    dkuspark.write_with_schema(dataiku.Dataset(OUT), df_out)
+
+          
+      
