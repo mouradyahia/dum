@@ -1,238 +1,208 @@
-# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
 # -*- coding: utf-8 -*-
+# PRODUCT: in : PH1_var_stats_stacked (phase 1), PHASE2_02_COR_DESIGN.DIRECT_DEBITS_CASH_FLOW_KPI_PH2 (phase 2)
+#          out: DIRECT_DEBITS_CASH_FLOW_KPI (PostgreSQL), partitioned country x photo_date: one run = one country, one run date.
+#               Each partition is the complete vision (48 months) as of its photo_date; a run replaces only its own partition.
+#               The same month is therefore present in several partitions: readers filter on ONE photo_date (the latest).
+#          phase 2 dependency: photo_date "All available" (photos after the run date are dropped here), country "Equals".
+#
+# Phase 2: the photo of the run month, then the photo of the month before, and so on: it stops at the first month
+#          that has no photo (photos 07, 09, 10 and a run on 10: photos 10 and 09 are used, 07 is not).
+#          A photo counts only for its own month and the 5 before (PH2_MONTHS_PER_PHOTO): the older lines it may hold are ignored.
+#          Each (country, month) comes from the latest photo that counts for it.
+# Phase 1: only the (country, month) that no phase 2 photo covers. Never both on the same month.
+# Country: internal "country" = iso2 (fr) for both phases; output "country" = iso2, "country_of_direct_debits" = iso3 (FRA).
+import numpy as np
+import pandas as pd
 import dataiku
-from dataiku import spark as dkuspark
-from pyspark import SparkContext
-from pyspark.sql import SQLContext, Window
-from pyspark.sql import functions as F
-
-from COR.prep import get_partition_value
-
-# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
-RECOMPUTE_MONTHS = 6
-GROUP_BY_LOT = False
-INVOICE_PREFIX   = "FLL"
-
-# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
-# THese are already enforced; just to be sure
-CASH_FLOW_FILTERS = {
-    "cod_cash_flow_type": ["DIRECT_DEBIT"],
-    "cod_cash_flow_direction": ["CREDIT"],
-}
-
-DS = "PHASE2_01_COR_DATASET."
-SRC = {
-    "invoice":             DS + "prep_cash_flow_ctr_fin_cdt_invoice_monthly_v1",
-    "cash_flow":           DS + "prep_cash_flow_monthly_v1",
-    "direct_debit":        DS + "prep_direct_debit_cash_flow_monthly_v1",
-    "failed":              DS + "prep_failed_cash_flow_monthly_v1",
-    "failure_reason":      DS + "prep_typ_cash_flow_failure_reason_monthly_v1",
-    "financing_condition": DS + "prep_c_leasing_financing_condition_monthly_v1",
-    "market":              DS + "prep_marche_ibl_ctrqtd_monthly_v1",
-}
-
-OUT = "DIRECT_DEBITS_CASH_FLOW_DETAILS"
-
-# * Keys of grouping
-K3 = ["cod_country", "cod_business_type", "id_cash_flow"]
-PK = K3 + ["id_leasing_contract", "id_leasing_fin_cdt", "id_leasing_invoice"]
-OUT_PK = ["cod_business_type", "cod_country", "id_direct_debit", "id_direct_debit_contract",
-          "id_direct_debit_financing_condition", "id_direct_debit_invoice"]
 
 
-# -------------------------------------------------------------------------------- NOTEBOOK-CELL: CODE
-def build_details(inv, cf, dd, fail, rsn, fc, mkt, photo_date):
-    """7 DataFrames of ONE photo and ONE country -> DETAILS lines of months M-5..M.
+RETENTION_MONTHS = 48
+PH2_MONTHS_PER_PHOTO = 6         # a photo is trusted on its own month and the 5 before
+PH1 = "PH1_var_stats_stacked"
+PH1_COUNTS = ["nb_DD_KO", "nb_NDD", "nb_NDD_KO", "nb_NDD2", "nb_NDD2_KO"]   # a phase 1 row is kept when one of them is > 0
+PH1_BLOCK = 500000               # phase 1 is read by blocks of this many rows
+PH2 = "PHASE2_02_COR_DESIGN.DIRECT_DEBITS_CASH_FLOW_KPI_PH2"
+OUT = "DIRECT_DEBITS_CASH_FLOW_KPI"
 
-    inv : cod_country, cod_business_type, id_cash_flow, id_leasing_contract, id_leasing_fin_cdt,
-          id_leasing_invoice, mt_direct_debit
-    cf  : cod_country, cod_business_type, id_cash_flow (+ filter columns)
-    dd  : cod_country, cod_business_type, id_cash_flow, dt_direct_debit (date), dt_closing_direct_debit_cash_flow
-    fail: cod_country, cod_business_type, id_cash_flow, dt_closing_failed_cash_flow, dt_failure (date), cod_cash_flow_failure_reason
-    rsn : cod_country, cod_business_type, cod_cash_flow_failure_reason, lib_cash_flow_failure_reason
-    fc  : cod_country, cod_business_type, id_leasing_contract, id_leasing_fin_cdt, cod_rent_payment_frequency
-    mkt : id_leasing_contract, marche_code, marche, ibl, dtvaleur   (already the country of the partition)
-    """
+ISO2 = {"FRA": "fr", "ITA": "it", "NLD": "nl", "GBR": "gb", "ESP": "es", "BEL": "be", "DEU": "de"}   # iso3 -> iso2
+ISO3 = {v: k for k, v in ISO2.items()}                                                               # iso2 -> iso3
 
-    # Factures de loyer uniquement, montans sommé par clé de détail (mapping v1.1.5)
-    inv = (inv.filter(F.col("id_leasing_invoice").startswith(INVOICE_PREFIX))
-           .groupBy(*PK).agg(F.sum("mt_direct_debit").alias("mt_direct_debit")))
-
-    for col, values in CASH_FLOW_FILTERS.items():
-        cf = cf.filter(F.col(col).isin(values))
-    # rule 13 (v1.1.7): several natures for one debit -> empty first, else MANUAL, else AUTOMATIC
-    nature = F.col("cod_cash_flow_processing_nature")
-    cf = cf.groupBy(*K3).agg(F.when(F.max(nature.isNull().cast("int")) == 0, F.max(nature)).alias("cod_cash_flow_processing_nature"))
-    # v1.1.6 (provisional): DIRECT_DEBIT duplicates removed by group by key + date, max closing date
-    dd = dd.groupBy(*K3, "dt_direct_debit").agg(F.max("dt_closing_direct_debit_cash_flow").alias("dt_closing_direct_debit_cash_flow"))
+# phase 2 name -> internal name (the phase 1 one); the output is renamed back to the phase 2 names
+AXES_P2 = {"year_and_month_of_1st_direct_debits": "month_year",
+           "country_of_direct_debits": "country",
+           "direct_debit_failure_reason_code": "code",
+           "lib_of_direct_debit_failure_reason_code": "lib_code",
+           "lib_of_contract_ibl": "ibl", "lib_of_contract_ibl_market": "marche",
+           "direct_debit_amount_range": "plage_montant",
+           "direct_debit_day_of_month": "prelevement_day"}
+AXES = list(AXES_P2.values())
+RATES_P2 = {"1st_new_direct_debits_success_rate": "success_rate", "2nd_new_direct_debits_success_rate": "success_rate_2"}
+# phase 2 name -> common name. nb_DD / amount_DD do not exist in phase 1 (empty there).
+MEASURES = {f"{p2}_contracts_{name}_direct_debits": f"{p1}_{short}"
+            for name, short in [("1st", "DD"), ("with_failed_1st", "DD_KO"), ("1st_new", "NDD"), ("with_failed_1st_new", "NDD_KO"),
+                                ("2nd_new", "NDD2"), ("with_failed_2nd_new", "NDD2_KO")]
+            for p2, p1 in [("nb", "nb"), ("amt", "amount")]}
 
 
-    # 2. one line per debit x contract x lot x invoice: inner cash flow, LEFT direct debit (mapping);
-    #    Direct Debit date is not nullable in the mapping -> stop if a line has none
-    base = inv.join(cf, K3).join(dd, K3, "left")
-    n_null = base.filter(F.col("dt_direct_debit").isNull()).count()
-    if n_null:
-        raise RuntimeError(f"[details] {n_null} lines without dt_direct_debit (spec: not null), nothing written")
+def get_partition_value(dimension):
+    """Value of the partition dimension (e.g. 'nl' or '2026-07-31')."""
+    flow_variables = dataiku.dku_flow_variables
+    for prefix in ("DKU_DST_", "DKU_SRC_"):
+        value = flow_variables.get(prefix + dimension)
+        if value:
+            return value
+    raise ValueError(f"Dimension '{dimension}' not found. Available variables: {sorted(flow_variables)}")
 
-    # 3. groups and attempt order (rules 4, 5, 6 v1.1.6) PER INVOICE (T1), on the whole photo:
-    #    a debit on several invoices can have a different group / order on each invoice
-    grp_key = ["cod_country", "cod_business_type", "id_leasing_invoice"] + (["id_leasing_fin_cdt"] if GROUP_BY_LOT else [])
-    pairs = base.select(*grp_key, "id_cash_flow", "dt_direct_debit").distinct()
-    w_inv = Window.partitionBy(*grp_key).orderBy("dt_direct_debit", "id_cash_flow")
-    pairs = (pairs
-             .withColumn("dd_order_num_in_group", F.row_number().over(w_inv))                # rule 5: rank of this debit on this invoice
-             .withColumn("id_group_direct_debits", F.first("id_cash_flow").over(w_inv))       # rule 4: debit of the oldest date on this invoice
-             .withColumn("dt_oldest_dd_due_date_in_group", F.first("dt_direct_debit").over(w_inv))  # rule 6: date of that first debit
-             .withColumn("flg_invoice_seen", (F.col("dd_order_num_in_group") > 1).cast("int"))      # rules 9-12: T1 existed
-             .drop("dt_direct_debit"))
-    base = base.join(pairs, grp_key + ["id_cash_flow"])
 
-    # 4. failures (rules 1, 2, 3): several records for one debit -> the one of the max closing date (mapping v1.1.8)
-    w_f = Window.partitionBy(*K3).orderBy(F.col("dt_closing_failed_cash_flow").desc())
-    fail = fail.withColumn("rn", F.row_number().over(w_f)).filter("rn = 1").drop("rn", "dt_closing_failed_cash_flow")
-    rsn = rsn.dropDuplicates(["cod_country", "cod_business_type", "cod_cash_flow_failure_reason"])
-    fail = fail.join(rsn, ["cod_country", "cod_business_type", "cod_cash_flow_failure_reason"], "left")
-    base = base.join(fail, K3, "left")
+def clean(col):
+    """12.0 / '12.0' / ' 12 ' -> '12'; empty -> None."""
+    s = col.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+    return s.astype(object).where(s.notna() & (s != ""), None)
 
-    # 5. periodicity (lot level), market / IBL (contract level): last known value, then frozen with the month
-    fc = fc.dropDuplicates(["cod_country", "cod_business_type", "id_leasing_contract", "id_leasing_fin_cdt"])
-    base = base.join(fc, ["cod_country", "cod_business_type", "id_leasing_contract", "id_leasing_fin_cdt"], "left")
-    w_m = Window.partitionBy("id_leasing_contract").orderBy(F.col("dtvaleur").desc_nulls_last())
-    mkt = mkt.withColumn("rn", F.row_number().over(w_m)).filter("rn = 1").drop("rn", "dtvaleur")
-    base = base.join(mkt, ["id_leasing_contract"], "left")     # same country: the partition
 
-    # 6. the 6 indicators (rules 7..12): order 1 = DD, 2 = NDD1, 3 = NDD2, > 3 not flagged (validated)
-    #    failed = failure date not null (rules 8, 10, 12); orders 2 and 3 need the line's invoice already debited (rules 9-12)
-    failed = F.col("dt_failure").isNotNull()
-    def flag(order, cond):
-        seen = F.lit(True) if order == 1 else (F.col("flg_invoice_seen") == 1)
-        return F.when(seen & (F.col("dd_order_num_in_group") == order) & cond, 1).otherwise(0)
-    base = (base
-            .withColumn("flg_initial_dd",        flag(1, F.lit(True)))
-            .withColumn("flg_failed_initial_dd", flag(1, failed))
-            .withColumn("flg_1st_new_dd",        flag(2, F.lit(True)))
-            .withColumn("flg_failed_1st_new_dd", flag(2, failed))
-            .withColumn("flg_2nd_new_dd",        flag(3, F.lit(True)))
-            .withColumn("flg_failed_2nd_new_dd", flag(3, failed)))
-
-    # 7. keep only the recompute window M-5 .. M (older months are frozen in the Data Product)
-    m_first = F.trunc(F.lit(photo_date).cast("date"), "month")
-    out = base.filter((F.col("dt_direct_debit") >= F.add_months(m_first, -(RECOMPUTE_MONTHS - 1))) 
-                      & (F.col("dt_direct_debit") <  F.add_months(m_first, 1))
-                     )
-
-    
-    # 8. projection with the data product names (same as the as-built rules.py, plus 4 columns at the end)
-    return out.select(
-        "cod_business_type",
-        "cod_country",
-        F.col("id_cash_flow").alias("id_direct_debit"),
-        F.col("id_leasing_contract").alias("id_direct_debit_contract"),
-        F.col("id_leasing_fin_cdt").alias("id_direct_debit_financing_condition"),
-        F.col("id_leasing_invoice").alias("id_direct_debit_invoice"),
-        F.col("dt_direct_debit").alias("direct_debit_date"),
-        F.col("mt_direct_debit").alias("direct_debit_amount"),
-        F.col("cod_cash_flow_failure_reason").alias("direct_debit_failure_reason_code"),
-        F.col("lib_cash_flow_failure_reason").alias("lib_of_direct_debit_failure_reason_code"),
-        F.col("dt_failure").alias("direct_debit_failure_date"),
-        F.col("marche_code").alias("code_of_contract_ibl_market"),
-        F.col("marche").alias("lib_of_contract_ibl_market"),
-        F.col("ibl").alias("lib_of_contract_ibl"),
-        F.col("cod_rent_payment_frequency").alias("lib_of_financing_condition_recurrence"),
-        F.col("cod_cash_flow_processing_nature").alias("direct_debit_processing_type"),
-        F.col("id_group_direct_debits").alias("id_group_of_direct_debits"),
-        "dd_order_num_in_group",
-        F.col("dt_oldest_dd_due_date_in_group").alias("oldest_dd_due_date_in_group"),
-        F.col("flg_initial_dd").alias("flag_initial_direct_debit"),
-        F.col("flg_failed_initial_dd").alias("flag_failed_initial_direct_debit"),
-        F.col("flg_1st_new_dd").alias("flag_1st_new_direct_debit"),
-        F.col("flg_failed_1st_new_dd").alias("flag_failed_1st_new_direct_debit"),
-        F.col("flg_2nd_new_dd").alias("flag_2nd_new_direct_debit"),
-        F.col("flg_failed_2nd_new_dd").alias("flag_failed_2nd_new_direct_debit"),
-        F.current_timestamp().alias("tech_ingestion_ts"),
-        F.lit(photo_date).cast("date").alias("tech_photo_date"),       # photo that wrote the line
-    )
-
-def read(key, renames, country, photo_date, latest=False):
-    # latest=True: most recent photo <= photo_date (market: photos not end of month, input on 'All available')
-    df = dkuspark.get_dataframe(sql, dataiku.Dataset(SRC[key]))
-    photo = F.date_format("tech_photo_date", "yyyy-MM-dd")
-    df = df.filter((photo <= photo_date) & (F.col("tech_country_partition") == country))
-    if latest:
-        df = df.filter(photo == F.lit(df.agg(F.max(photo)).first()[0]))
-    else:
-        df = df.filter(photo == photo_date)
-    for old, new in renames.items():
-        df = df.withColumnRenamed(old, new)
+def from_phase2(df, run_date, cnt):
+    df = df.drop(columns=list(RATES_P2) + ["1st_direct_debits_success_rate", "country"], errors="ignore").rename(columns={**AXES_P2, **MEASURES})   # rates recomputed after the sum
+    if df.empty:
+        raise RuntimeError("[fusion] phase 2 is empty: nothing written")
+    df = df[df["country"].str.upper() == ISO3[cnt]].copy()                # input is iso3 (FRA)
+    if df.empty:
+        raise RuntimeError(f"[fusion] no phase 2 rows for {cnt}: nothing written")
+    df["country"] = cnt                                                     # iso2 from here on
+    if df["tech_photo_date"].isna().any():
+        raise RuntimeError("[fusion] phase 2 lines without tech_photo_date: nothing written")
+    df["tech_photo_date"] = pd.to_datetime(df["tech_photo_date"], utc=True).dt.tz_localize(None).dt.normalize()
+    if not run_date:
+        raise RuntimeError("[fusion] no run date (photo_date partition): nothing written")
+    try:
+        run_date = pd.Timestamp(run_date).normalize()
+    except (ValueError, TypeError):
+        raise RuntimeError(f"[fusion] run date '{run_date}' is not a date (expected e.g. 2026-09-30): nothing written")
+    print(f"[fusion] {cnt} | run date {run_date.date()} | phase 2 photos: {sorted(str(d.date()) for d in df['tech_photo_date'].unique())}")
+    # photos used: the one of the run month, then back month by month until a month has no photo
+    photo_month = df["tech_photo_date"].dt.to_period("M")
+    available, used, m = set(photo_month), [], run_date.to_period("M")
+    while m in available:
+        used.append(m)
+        m -= 1
+    if not used:
+        raise RuntimeError(f"[fusion] no phase 2 photo for the run month {run_date.to_period('M')}: nothing written")
+    print(f"[fusion] photos used: {used[-1]} -> {used[0]}")
+    df = df[photo_month.isin(used) & (df["tech_photo_date"] <= run_date)].copy()
+    if df.empty:
+        raise RuntimeError(f"[fusion] no phase 2 photo up to {run_date.date()}: nothing written")
+    # a photo counts only for its last PH2_MONTHS_PER_PHOTO months (photo 2026-08-31: 2026-03 -> 2026-08)
+    month = pd.PeriodIndex(df["month_year"], freq="M")
+    age = (df["tech_photo_date"].dt.year * 12 + df["tech_photo_date"].dt.month) - (month.year * 12 + month.month)
+    df = df[(age >= 0) & (age < PH2_MONTHS_PER_PHOTO)].copy()
+    if df.empty:
+        raise RuntimeError(f"[fusion] no phase 2 month in the last {PH2_MONTHS_PER_PHOTO} months of the photos up to {run_date.date()}: nothing written")
+    # per country and month, keep only the latest photo that counts for it
+    df = df[df["tech_photo_date"] == df.groupby(["country", "month_year"])["tech_photo_date"].transform("max")].copy()
+    df["code"] = clean(df["code"])
+    df["prelevement_day"] = clean(df["prelevement_day"])
+    df["lib_code"] = clean(df["lib_code"])
+    nums = list(MEASURES.values())
+    df[nums] = df[nums].astype(float)
+    df = df.groupby(AXES + ["tech_photo_date"], dropna=False, as_index=False)[nums].sum()   # sums the business types
+    df["success_rate"] = 1 - (df["nb_NDD_KO"] / df["nb_NDD"]).fillna(0)   # same formula as phase 1
+    df["success_rate_2"] = 1 - (df["nb_NDD2_KO"] / df["nb_NDD2"]).fillna(0)
+    df["phase"] = "PHASE_2"
     return df
 
-def validate(df_out):
-    # controls before writing: not empty, PK unique (decided: uniqueness check at each load)
-    n = df_out.count()
-    dups = df_out.groupBy(*OUT_PK).count().filter("count > 1")
-    n_dups = dups.count()
 
-    print(f"[details] {n} lines, {n_dups} duplicate keys")
-    if n == 0:
-        raise RuntimeError(f"[details] empty result for {country}|{photo_date}: photo missing or filters wrong, nothing written")
+def from_phase1(df, cnt):
+    df["country"] = cnt                                                     # iso2; read_phase1 already filtered on it
+    df["code"] = clean(df["code"])
+    df["prelevement_day"] = clean(df["prelevement_day"])
+    df["nb_DD"] = df["amount_DD"] = np.nan
+    df["lib_code"] = df["tech_photo_date"] = None
+    df["phase"] = "PHASE_1"
+    return df
+
+
+def window(ph2):
+    """The 48 months kept, ending on the latest phase 2 month: ['2022-11', ..., '2026-10']."""
+    last = pd.Period(ph2["month_year"].max(), "M")
+    return [str(m) for m in pd.period_range(last - (RETENTION_MONTHS - 1), last, freq="M")]
+
+
+def months_without_phase2(ph2):
+    """Months of the window that no phase 2 photo covers: the only ones phase 1 is read for."""
+    return sorted(set(window(ph2)) - set(ph2["month_year"]))
+
+
+def fuse(ph1, ph2):
+    """ph1 = None when phase 2 covers the whole window (phase 1 has slid out)."""
+    key = ["country", "month_year"]
+    if ph1 is None:
+        out = ph2.copy()
+    else:
+        covered = pd.MultiIndex.from_frame(ph2[key].drop_duplicates())
+        ph1 = ph1[~pd.MultiIndex.from_frame(ph1[key]).isin(covered)]   # phase 1 only where phase 2 has nothing
+        out = pd.concat([ph1, ph2], ignore_index=True)
+    months = window(ph2)
+    oldest = months[0]
+    out = out[out["month_year"].isin(months)]
+    n_dups = out.duplicated(AXES).sum()
     if n_dups:
-        dups.show(50, truncate=False)   # the repeated keys, to send to DCP
-        raise RuntimeError(f"[details] {n_dups} duplicate DETAILS keys, nothing written")
+        raise RuntimeError(f"[fusion] {n_dups} duplicate axis sets: nothing written")
+    # a hole = a month with nothing between the first and the last month of the history (missing photos or missing phase 1)
+    have = set(out["month_year"])
+    holes = [m for m in months if m > min(have) and m not in have]
+    if holes:
+        raise RuntimeError(f"[fusion] months with no data inside the history: {holes}: nothing written")
+    print(f"[fusion] kept from {oldest} | phase 2 months: {ph2.groupby('country')['month_year'].agg(['min', 'max', 'nunique']).to_dict('index')}")
+    print(out.groupby(["country", "phase"]).agg(rows=("code", "size"), first=("month_year", "min"), last=("month_year", "max")))
+    cols = AXES + list(MEASURES.values()) + list(RATES_P2.values()) + ["tech_photo_date", "phase"]
+    out = out[cols].copy()
+    money = [c for c in MEASURES.values() if c.startswith("amount_")] + list(RATES_P2.values())
+    out[money] = out[money].astype(float).round(2)                       # amounts and rates: 2 decimals
+    counts = [c for c in MEASURES.values() if c.startswith("nb_")]
+    out[counts] = out[counts].round().astype("Int64")                    # counts: nullable int -> bigint in PG, None stays NULL
+    return out
+
+
+def to_phase2_names(df):
+    back = {v: k for k, v in {**AXES_P2, **MEASURES, **RATES_P2}.items()}
+    out = df.rename(columns=back)
+    out["country"] = out["country_of_direct_debits"]                        # iso2
+    out["country_of_direct_debits"] = out["country"].map(ISO3)              # iso3
+    out["tech_ingestion_ts"] = pd.Timestamp.now(tz="UTC")
+    return out[[c for c in out.columns if c not in ("phase", "country")] + ["phase", "country"]]   # same order as the table
+
+
+def read_phase1(oldest, cnt):
+    """Phase 1 holds every combination of axes, most of them with 0 everywhere (37.9 M rows): it is read by blocks
+    and only the rows of the country, from the oldest month needed, with at least one count > 0 are kept."""
+    kept, n_read = [], 0
+    for part in dataiku.Dataset(PH1).iter_dataframes(chunksize=PH1_BLOCK, infer_with_pandas=False,
+                                                     keep_default_na=False, na_values=[""]):
+        n_read += len(part)
+        keep = ((part["month_year"].astype(str) >= oldest)
+                & part["country"].astype(str).str.lower().str.startswith(cnt)
+                & (part[PH1_COUNTS].apply(pd.to_numeric, errors="coerce").max(axis=1) > 0))
+        kept.append(part[keep])
+    out = pd.concat(kept, ignore_index=True) if kept else pd.DataFrame()
+    print(f"[fusion] phase 1: {n_read} rows read, {len(out)} kept (from {oldest}, {cnt})")
+    return out
 
 
 if __name__ == "__main__":
+    run_date = get_partition_value("photo_date")   # e.g. 2026-10-31: the vision as of that date
+    cnt = get_partition_value("country")           # iso2, e.g. fr
+    if cnt not in ISO3:
+        raise RuntimeError(f"[fusion] unknown country {cnt}: add it to ISO2")
+    ph2 = from_phase2(dataiku.Dataset(PH2).get_dataframe(infer_with_pandas=False, na_values=[""]), run_date, cnt)
 
-    sql = SQLContext(SparkContext.getOrCreate())
-    country = get_partition_value("country")
-    photo_date = get_partition_value("photo_date")
-    print(f"[details] {OUT} | partition {country}|{photo_date} | window {RECOMPUTE_MONTHS} months")
+    needed = months_without_phase2(ph2)
+    if needed:
+        ph1 = read_phase1(needed[0], cnt)
+        if ph1.empty:
+            raise RuntimeError(f"[fusion] phase 1 is empty but {len(needed)} months need it ({needed[0]} -> {needed[-1]}): nothing written")
+        ph1 = from_phase1(ph1, cnt)
+    else:
+        print("[fusion] phase 2 covers the 48 months: phase 1 is not read any more")
+        ph1 = None
 
-    inv_rename = {"cod_country_iso3_cash_flow": "cod_country",
-                  "cod_business_type_cash_flow": "cod_business_type"}
-    inv = (read("invoice", inv_rename, country, photo_date)
-           .select(*PK, F.col("mt_settled").cast("decimal(18,2)").alias("mt_direct_debit")))
-
-    cf_rename = {"cod_country_iso3_cash_flow": "cod_country",
-                 "cod_business_type_cash_flow": "cod_business_type",
-                 "cod_payment_method": "cod_cash_flow_type"}
-    cf = (read("cash_flow", cf_rename, country, photo_date)
-          .drop_duplicates(["tech_row_hash"])
-          .select(*K3, "cod_cash_flow_processing_nature", *CASH_FLOW_FILTERS.keys()))
-
-    dd_rename = {"cod_country_iso3_direct_debit_cash_flow": "cod_country",
-                 "cod_business_type_direct_debit_cash_flow": "cod_business_type",
-                 "id_direct_debit_cash_flow": "id_cash_flow"}
-    dd = (read("direct_debit", dd_rename, country, photo_date)
-        .select(*K3, F.to_date("dt_direct_debit").alias("dt_direct_debit"), "dt_closing_direct_debit_cash_flow"))
-
-    fail_rename = {"cod_country_iso3_failed_cash_flow": "cod_country",
-                   "cod_business_type_failed_cash_flow": "cod_business_type"}
-    fail = (read("failed", fail_rename, country, photo_date)
-            .select(*K3, "dt_closing_failed_cash_flow",
-                    F.to_date("dt_cash_flow_failure_recording").alias("dt_failure"),
-                    "cod_cash_flow_failure_reason"))
-
-    rsn_rename = {"cod_country_iso3_cash_flow_failure_reason": "cod_country",
-                  "cod_business_type_cash_flow_failure_reason": "cod_business_type"}
-    rsn = (read("failure_reason", rsn_rename, country, photo_date)
-           .select("cod_country", "cod_business_type", "cod_cash_flow_failure_reason", "lib_cash_flow_failure_reason"))
-
-    # mapping v1.1.4: joined on the CONTRACT country / business columns
-    fc_rename = {"cod_country_iso3_leasing_contract": "cod_country",
-                 "cod_business_type_leasing_contract": "cod_business_type"}
-    fc = (read("financing_condition", fc_rename, country, photo_date)
-        .select("cod_country", "cod_business_type", "id_leasing_contract", "id_leasing_fin_cdt",
-                "cod_rent_payment_frequency"))
-
-    mkt = (read("market", {}, country, photo_date, latest=True)
-           .select(F.col("contrat_code").alias("id_leasing_contract"),
-                   "marche_code", "marche", "ibl", F.to_date("dtvaleur").alias("dtvaleur")))
-
-    df_out = build_details(inv, cf, dd, fail, rsn, fc, mkt, photo_date).cache()
-
-    validate(df_out)
-
-    dkuspark.write_with_schema(dataiku.Dataset(OUT), df_out)
-
-          
-      
+    # every check is done before this line: on any error the partition keeps what it held
+    dataiku.Dataset(OUT).write_with_schema(to_phase2_names(fuse(ph1, ph2)))
