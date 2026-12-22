@@ -1,5 +1,5 @@
 -- Checks after running compute_details_PH2 (one vision per country x photo_date).
--- Table: replace "DIRECT_DEBITS_CASH_FLOW_DETAILS" everywhere if the PostgreSQL table has another name
+-- Table: replace direct_debits_cash_flow_details everywhere if the PostgreSQL table has another name
 -- (dataset > Settings > Connection). Run the queries one by one.
 
 
@@ -12,7 +12,7 @@ select country,
        min(to_char(cast(direct_debit_date as date), 'YYYY-MM')) as first_month,
        max(to_char(cast(direct_debit_date as date), 'YYYY-MM')) as last_month,
        count(distinct to_char(cast(direct_debit_date as date), 'YYYY-MM')) as nb_months
-from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+from direct_debits_cash_flow_details
 group by 1, 2
 order by 1, 2;
 
@@ -26,7 +26,7 @@ select country,
        to_char(cast(direct_debit_date as date), 'YYYY-MM')  as month,
        cast(tech_photo_date as date)                        as source_photo,
        count(*)                                             as nb_lines
-from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+from direct_debits_cash_flow_details
 group by 1, 2, 3, 4
 order by 1, 2, 3, 4;
 
@@ -36,7 +36,7 @@ select country,
        cast(photo_date as date)                             as vision,
        to_char(cast(direct_debit_date as date), 'YYYY-MM')  as month,
        count(distinct cast(tech_photo_date as date))        as nb_photos
-from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+from direct_debits_cash_flow_details
 group by 1, 2, 3
 having count(distinct cast(tech_photo_date as date)) > 1
 order by 1, 2, 3;
@@ -54,7 +54,7 @@ from (
          cast(tech_photo_date as date)                       as source_photo,
          (extract(year from cast(tech_photo_date as date)) * 12 + extract(month from cast(tech_photo_date as date)))
        - (extract(year from cast(direct_debit_date as date)) * 12 + extract(month from cast(direct_debit_date as date))) as age
-  from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+  from direct_debits_cash_flow_details
 ) t
 where source_photo > vision
    or (date_trunc('month', source_photo) =  date_trunc('month', vision) and age not between 0 and 5)
@@ -68,7 +68,7 @@ order by 1, 2, 3;
 select country, cast(photo_date as date) as vision,
        cod_business_type, cod_country, id_direct_debit, id_direct_debit_contract,
        id_direct_debit_financing_condition, id_direct_debit_invoice, count(*) as nb_copies
-from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+from direct_debits_cash_flow_details
 group by 1, 2, 3, 4, 5, 6, 7, 8
 having count(*) > 1
 order by nb_copies desc
@@ -77,7 +77,7 @@ limit 50;
 
 -- Q6. Country: each vision holds only its own country. Expected: one row per vision, fr with FRA.
 select country, cast(photo_date as date) as vision, cod_country, count(*) as nb_lines
-from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+from direct_debits_cash_flow_details
 group by 1, 2, 3
 order by 1, 2, 3;
 
@@ -91,13 +91,13 @@ select coalesce(a.month, b.month) as month,
        case when a.source_photo = b.source_photo and a.nb_lines <> b.nb_lines then 'DIFFERENT' else '' end as alert
 from (select to_char(cast(direct_debit_date as date), 'YYYY-MM') as month,
              min(cast(tech_photo_date as date)) as source_photo, count(*) as nb_lines
-      from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+      from direct_debits_cash_flow_details
       where country = 'fr' and cast(photo_date as date) = date '2026-09-30'
       group by 1) a
 full join
      (select to_char(cast(direct_debit_date as date), 'YYYY-MM') as month,
              min(cast(tech_photo_date as date)) as source_photo, count(*) as nb_lines
-      from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+      from direct_debits_cash_flow_details
       where country = 'fr' and cast(photo_date as date) = date '2026-10-31'
       group by 1) b on a.month = b.month
 order by 1;
@@ -107,7 +107,7 @@ order by 1;
 --     direct_debit_failure_reason_code and id_direct_debit_financing_condition as text.
 select column_name, data_type
 from information_schema.columns
-where table_name = 'DIRECT_DEBITS_CASH_FLOW_DETAILS'
+where table_name = 'direct_debits_cash_flow_details'
 order by ordinal_position;
 
 
@@ -117,7 +117,7 @@ select cast(photo_date as date) as vision,
        sum(case when direct_debit_failure_reason_code like '%.0' then 1 else 0 end)        as codes_ending_with_dot_zero,
        sum(case when id_direct_debit_financing_condition = 'N/A' then 1 else 0 end)        as fin_cond_na,
        sum(case when id_direct_debit_financing_condition is null then 1 else 0 end)        as fin_cond_empty
-from "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+from direct_debits_cash_flow_details
 where country = 'fr'
 group by 1
 order by 1;
