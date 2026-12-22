@@ -1,123 +1,115 @@
--- Checks after running compute_details_PH2 (one vision per country x photo_date).
--- Table: replace direct_debits_cash_flow_details_pg everywhere if the PostgreSQL table has another name
--- (dataset > Settings > Connection). Run the queries one by one.
+# -*- coding: utf-8 -*-
+# PRODUCT (PySpark): in : PHASE2_02_COR_DESIGN.DIRECT_DEBITS_CASH_FLOW_DETAILS (phase 2 photos, one partition per country x photo_date)
+#                    out: DIRECT_DEBITS_CASH_FLOW_DETAILS (PostgreSQL), partitioned country x photo_date: one run = one country, one run date.
+#               Each partition is the complete vision (up to 48 months) as of its photo_date; a run replaces only its own partition.
+#               The same line is therefore present in several partitions: readers filter on ONE photo_date (the latest).
+#          input dependency: photo_date "All available" (photos after the run date are dropped here), country "Equals".
+#
+# Photos used: the photo of the run month, then the photo of the month before, and so on: it stops at the first month
+#              that has no photo (photos 07, 09, 10 and a run on 10: photos 10 and 09 are used, 07 is not).
+# A photo counts only for its own month and the 5 before (MONTHS_PER_PHOTO).
+# Each month comes from the latest photo that counts for it:
+#   run on 10 with photos 08, 09, 10 -> months 05..10 from photo 10, month 04 from photo 09, month 03 from photo 08.
+import datetime
+
+import dataiku
+from dataiku import spark as dkuspark
+from pyspark import SparkContext
+from pyspark.sql import SQLContext
+from pyspark.sql import functions as F
 
 
--- Q1. One line per vision: number of lines, first and last month, number of months.
---     Expected: one row per run (fr 2026-08-31, fr 2026-09-30, fr 2026-10-31),
---     last_month = month of photo_date, nb_months = last_month - first_month + 1 (no missing month).
-select country,
-       cast(photo_date as date)                               as vision,
-       count(*)                                               as nb_lines,
-       min(to_char(cast(direct_debit_date as date), 'YYYY-MM')) as first_month,
-       max(to_char(cast(direct_debit_date as date), 'YYYY-MM')) as last_month,
-       count(distinct to_char(cast(direct_debit_date as date), 'YYYY-MM')) as nb_months
-from direct_debits_cash_flow_details_pg
-group by 1, 2
-order by 1, 2;
+RETENTION_MONTHS = 48
+MONTHS_PER_PHOTO = 6                  # a photo is trusted on its own month and the 5 before
+DATE_COL = "direct_debit_date"        # debit date column of DETAILS: gives the month of a line
+PHOTO_COL = "tech_photo_date"         # photo that wrote the line
+OUT_PK = ["cod_business_type", "cod_country", "id_direct_debit", "id_direct_debit_contract",
+          "id_direct_debit_financing_condition", "id_direct_debit_invoice"]
+SRC = "PHASE2_02_COR_DESIGN.DIRECT_DEBITS_CASH_FLOW_DETAILS"
+OUT = "DIRECT_DEBITS_CASH_FLOW_DETAILS"
+
+ISO3 = {"fr": "FRA", "it": "ITA", "nl": "NLD", "gb": "GBR", "es": "ESP", "be": "BEL", "de": "DEU"}   # iso2 -> iso3
 
 
--- Q2. The staircase: for each vision and each month, which photo fed it and how many lines.
---     Expected for vision 2026-10-31 with photos 08, 09, 10:
---       2026-03 <- photo 2026-08-31, 2026-04 <- photo 2026-09-30, 2026-05 .. 2026-10 <- photo 2026-10-31.
---     Expected for vision 2026-09-30: 2026-03 <- 08, 2026-04 .. 2026-09 <- 09.
-select country,
-       cast(photo_date as date)                             as vision,
-       to_char(cast(direct_debit_date as date), 'YYYY-MM')  as month,
-       cast(tech_photo_date as date)                        as source_photo,
-       count(*)                                             as nb_lines
-from direct_debits_cash_flow_details_pg
-group by 1, 2, 3, 4
-order by 1, 2, 3, 4;
+def get_partition_value(dimension):
+    """Value of the partition dimension (e.g. 'nl' or '2026-07-31')."""
+    flow_variables = dataiku.dku_flow_variables
+    for prefix in ("DKU_DST_", "DKU_SRC_"):
+        value = flow_variables.get(prefix + dimension)
+        if value:
+            return value
+    raise ValueError(f"Dimension '{dimension}' not found. Available variables: {sorted(flow_variables)}")
 
 
--- Q3. A month fed by more than one photo inside the same vision. Expected: no row.
-select country,
-       cast(photo_date as date)                             as vision,
-       to_char(cast(direct_debit_date as date), 'YYYY-MM')  as month,
-       count(distinct cast(tech_photo_date as date))        as nb_photos
-from direct_debits_cash_flow_details_pg
-group by 1, 2, 3
-having count(distinct cast(tech_photo_date as date)) > 1
-order by 1, 2, 3;
+def month_number(col):
+    """Date column -> year * 12 + month (whole number, empty stays empty)."""
+    return F.year(col) * 12 + F.month(col)
 
 
--- Q4. Lines that break the rule "a photo counts for its own month and the 5 before, the latest photo wins".
---     age = number of months between the source photo and the month of the line.
---     Rule: source photo = photo of the vision -> age 0 to 5 ; older source photo -> age exactly 5.
---     Also: no source photo after the vision. Expected: no row.
-select country, vision, month, source_photo, age, count(*) as nb_lines
-from (
-  select country,
-         cast(photo_date as date)                            as vision,
-         to_char(cast(direct_debit_date as date), 'YYYY-MM') as month,
-         cast(tech_photo_date as date)                       as source_photo,
-         (extract(year from cast(tech_photo_date as date)) * 12 + extract(month from cast(tech_photo_date as date)))
-       - (extract(year from cast(direct_debit_date as date)) * 12 + extract(month from cast(direct_debit_date as date))) as age
-  from direct_debits_cash_flow_details_pg
-) t
-where source_photo > vision
-   or (date_trunc('month', source_photo) =  date_trunc('month', vision) and age not between 0 and 5)
-   or (date_trunc('month', source_photo) <  date_trunc('month', vision) and age <> 5)
-group by 1, 2, 3, 4, 5
-order by 1, 2, 3;
+def as_month(number):
+    """year * 12 + month -> '2026-10'."""
+    return f"{(number - 1) // 12}-{(number - 1) % 12 + 1:02d}"
 
 
--- Q5. Duplicate keys inside one vision. Expected: no row.
---     (The same key in two different visions is normal: each vision is a full copy.)
-select country, cast(photo_date as date) as vision,
-       cod_business_type, cod_country, id_direct_debit, id_direct_debit_contract,
-       id_direct_debit_financing_condition, id_direct_debit_invoice, count(*) as nb_copies
-from direct_debits_cash_flow_details_pg
-group by 1, 2, 3, 4, 5, 6, 7, 8
-having count(*) > 1
-order by nb_copies desc
-limit 50;
+def vision(df, run_date, cnt):
+    """df: the DETAILS lines of every photo read -> the complete details as of run_date for one country."""
+    if cnt not in ISO3:
+        raise RuntimeError(f"[details] unknown country {cnt}: add it to ISO3")
+    if not run_date:
+        raise RuntimeError("[details] no run date (photo_date partition): nothing written")
+    try:
+        run = datetime.date.fromisoformat(str(run_date)[:10])
+    except ValueError:
+        raise RuntimeError(f"[details] run date '{run_date}' is not a date (expected e.g. 2026-09-30): nothing written")
+    run_month = run.year * 12 + run.month
+    columns = df.columns
+
+    df = (df.filter(F.upper(F.col("cod_country")) == ISO3[cnt])
+            .withColumn("_month", month_number(F.col(DATE_COL)))
+            .withColumn("_photo", month_number(F.col(PHOTO_COL))))
+    # one pass: the photos present, and the lines that have no photo
+    seen = {r["_photo"]: r["count"] for r in df.groupBy("_photo").count().collect()}
+    if seen.get(None):
+        raise RuntimeError(f"[details] {seen[None]} lines without {PHOTO_COL}: nothing written")
+    photos = set(seen)
+    print(f"[details] {cnt} | run date {run} | photos: {[as_month(p) for p in sorted(photos)]}")
+
+    # photos used: the one of the run month, then back month by month until a month has no photo
+    used, m = [], run_month
+    while m in photos:
+        used.append(m)
+        m -= 1
+    if not used:
+        raise RuntimeError(f"[details] no photo of {cnt} for the run month {as_month(run_month)}: nothing written")
+    print(f"[details] photos used: {as_month(used[-1])} -> {as_month(used[0])}")
+
+    # photo of the run month: its 6 months. Older photo: only its oldest month (the newer photos replace the others)
+    age = F.col("_photo") - F.col("_month")
+    out = df.filter(F.col("_photo").isin(used)
+                    & (((F.col("_photo") == run_month) & (age >= 0) & (age < MONTHS_PER_PHOTO))
+                       | ((F.col("_photo") < run_month) & (age == MONTHS_PER_PHOTO - 1)))
+                    & (F.col("_month") > run_month - RETENTION_MONTHS)).cache()
+
+    source = sorted((r["_month"], r["_photo"], r["count"]) for r in out.groupBy("_month", "_photo").count().collect())
+    if not source:
+        raise RuntimeError(f"[details] no line in the photos used up to {run}: nothing written")
+    n_dups = out.groupBy(*OUT_PK).count().filter("count > 1").count()
+    if n_dups:
+        raise RuntimeError(f"[details] {n_dups} duplicate keys in the vision: nothing written")
+    # a hole = a month with nothing between the first and the last month of the vision
+    have = {m for m, _, _ in source}
+    holes = [as_month(m) for m in range(min(have), run_month + 1) if m not in have]
+    if holes:
+        raise RuntimeError(f"[details] months with no line inside the vision: {holes}: nothing written")
+    print("[details] month <- photo (lines): " + ", ".join(f"{as_month(m)} <- {as_month(p)} ({n})" for m, p, n in source))
+    print(f"[details] {cnt}|{run}: {sum(n for _, _, n in source)} lines in the vision")
+    return out.select(*columns).withColumn("country", F.lit(cnt))   # iso2: the partition column, last
 
 
--- Q6. Country: each vision holds only its own country. Expected: one row per vision, fr with FRA.
-select country, cast(photo_date as date) as vision, cod_country, count(*) as nb_lines
-from direct_debits_cash_flow_details_pg
-group by 1, 2, 3
-order by 1, 2, 3;
-
-
--- Q7. Two visions side by side, month by month (change the two dates if needed).
---     Expected: a month fed by the same photo in both visions has the same number of lines in both;
---     the newest month exists only in the later vision.
-select coalesce(a.month, b.month) as month,
-       a.source_photo as photo_in_vision_09, a.nb_lines as lines_in_vision_09,
-       b.source_photo as photo_in_vision_10, b.nb_lines as lines_in_vision_10,
-       case when a.source_photo = b.source_photo and a.nb_lines <> b.nb_lines then 'DIFFERENT' else '' end as alert
-from (select to_char(cast(direct_debit_date as date), 'YYYY-MM') as month,
-             min(cast(tech_photo_date as date)) as source_photo, count(*) as nb_lines
-      from direct_debits_cash_flow_details_pg
-      where country = 'fr' and cast(photo_date as date) = date '2026-09-30'
-      group by 1) a
-full join
-     (select to_char(cast(direct_debit_date as date), 'YYYY-MM') as month,
-             min(cast(tech_photo_date as date)) as source_photo, count(*) as nb_lines
-      from direct_debits_cash_flow_details_pg
-      where country = 'fr' and cast(photo_date as date) = date '2026-10-31'
-      group by 1) b on a.month = b.month
-order by 1;
-
-
--- Q8. Column types kept from the design table. Expected: dd_order_num_in_group and the 6 flags as integer,
---     direct_debit_failure_reason_code and id_direct_debit_financing_condition as text.
-select column_name, data_type
-from information_schema.columns
-where table_name = 'direct_debits_cash_flow_details_pg'
-order by ordinal_position;
-
-
--- Q9. Texts not damaged by the load: codes like '08' keep their zero, 'N/A' stays 'N/A'.
---     Expected: no code ending with '.0'; the N/A count is not 0 if the source has some.
-select cast(photo_date as date) as vision,
-       sum(case when direct_debit_failure_reason_code like '%.0' then 1 else 0 end)        as codes_ending_with_dot_zero,
-       sum(case when id_direct_debit_financing_condition = 'N/A' then 1 else 0 end)        as fin_cond_na,
-       sum(case when id_direct_debit_financing_condition is null then 1 else 0 end)        as fin_cond_empty
-from direct_debits_cash_flow_details_pg
-where country = 'fr'
-group by 1
-order by 1;
+if __name__ == "__main__":
+    sql = SQLContext(SparkContext.getOrCreate())
+    run_date = get_partition_value("photo_date")   # e.g. 2026-10-31: the vision as of that date
+    cnt = get_partition_value("country")           # iso2, e.g. fr
+    df = vision(dkuspark.get_dataframe(sql, dataiku.Dataset(SRC)), run_date, cnt)
+    # every check is done before this line: on any error the partition keeps what it held
+    dkuspark.write_with_schema(dataiku.Dataset(OUT), df)
